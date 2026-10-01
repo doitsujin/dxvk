@@ -82,7 +82,8 @@ namespace dxvk {
             IUnknown*                 pInterface,
       const D3D9_COMMON_TEXTURE_DESC* pDesc,
             D3DRESOURCETYPE           ResourceType,
-            HANDLE*                   pSharedHandle);
+            HANDLE*                   pSharedHandle,
+            void*                     pImportedPointer);
 
     ~D3D9CommonTexture();
 
@@ -520,6 +521,10 @@ namespace dxvk {
 
     ID3D9VkInteropTexture* GetVkInterop() { return &m_d3d9Interop; }
 
+    void* GetImportedPointer() const { return m_importedPointer; }
+
+    void CopyBufferToImportedPointer();
+
   private:
 
     D3D9DeviceEx*                 m_device;
@@ -537,7 +542,7 @@ namespace dxvk {
 
     D3D9SubresourceArray<
       uint32_t>                   m_memoryOffset = { };
-    
+
     uint32_t                      m_totalSize = 0;
 
     D3D9_VK_FORMAT_MAPPING        m_mapping;
@@ -567,6 +572,8 @@ namespace dxvk {
     std::array<D3DBOX, 6>         m_dirtyBoxes;
 
     D3D9VkInteropTexture          m_d3d9Interop;
+
+    void*                         m_importedPointer = nullptr;
 
     Rc<DxvkImage> CreatePrimaryImage(D3DRESOURCETYPE ResourceType, HANDLE* pSharedHandle) const;
 
