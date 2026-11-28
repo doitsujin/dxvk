@@ -10,7 +10,7 @@
 [submodule "subprojects/libdisplay-info"]
 	path = subprojects/libdisplay-info
 	url = https://github.com/doitsujin/libdisplay-info.git
-	branch = windows
+	branch = dxvk
 [submodule "subprojects/dxbc-spirv"]
 	path = subprojects/dxbc-spirv
 	url = https://github.com/doitsujin/dxbc-spirv.git
