@@ -5,7 +5,7 @@ namespace dxvk {
 
   DxvkDescriptorPool::DxvkDescriptorPool(
           DxvkDevice*               device)
-  : m_device(device) {
+  : m_device(device), m_pool(0u, DescriptorPool{}) {
 
   }
 
