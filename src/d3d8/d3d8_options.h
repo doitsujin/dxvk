@@ -20,9 +20,6 @@ namespace dxvk {
     /// Override application vertex shader declarations.
     std::vector<std::pair<D3DVSDE_REGISTER, D3DVSDT_TYPE>> forceVsDecl;
 
-    /// Enable/disable the drawcall batcher.
-    bool batching;
-
     /// Place all P8 textures in D3DPOOL_SCRATCH.
     bool placeP8InScratch;
 

@@ -25,7 +25,7 @@ namespace dxvk {
             UINT   OffsetToLock,
             UINT   SizeToLock,
             BYTE** ppbData,
-            DWORD  Flags) {
+            DWORD  Flags) final {
 
       if (unlikely(m_options->forceLegacyBuffers &&
                 !((m_usage & D3DUSAGE_DYNAMIC) && (m_usage & D3DUSAGE_WRITEONLY))))
@@ -38,11 +38,11 @@ namespace dxvk {
         Flags);
     }
 
-    HRESULT STDMETHODCALLTYPE Unlock() {
+    HRESULT STDMETHODCALLTYPE Unlock() final {
       return this->GetD3D9()->Unlock();
     }
 
-    void STDMETHODCALLTYPE PreLoad() {
+    void STDMETHODCALLTYPE PreLoad() final {
       this->GetD3D9()->PreLoad();
     }
 
@@ -67,7 +67,7 @@ namespace dxvk {
 
     D3DRESOURCETYPE STDMETHODCALLTYPE GetType() final;
 
-    HRESULT STDMETHODCALLTYPE GetDesc(D3DVERTEXBUFFER_DESC* pDesc);
+    HRESULT STDMETHODCALLTYPE GetDesc(D3DVERTEXBUFFER_DESC* pDesc) final;
 
   };
 

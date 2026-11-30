@@ -1205,10 +1205,6 @@ namespace dxvk {
       { "d3d9.memoryTrackTest",             "True" },
       { "d3d9.maxAvailableMemory",          "1024" },
     }} },
-    /* Motor City Online                          */
-    { R"(\\MCity_d\.exe$)", {{
-      { "d3d8.batching",                    "True" },
-    }} },
     /* Railroad Tycoon 3                          */
     { R"(\\RT3\.exe$)", {{
       { "d3d9.maxFrameRate",                 "-60" },
@@ -1220,11 +1216,6 @@ namespace dxvk {
     { R"(\\Pure Pinball 2\.0 REDUX\.exe$)", {{
       { "d3d8.forceVsDecl",  "0:2,4:2,7:4,9:1,8:1" },
     }} },
-    /* Need for Speed III: Hot Pursuit            *
-     * (with the "Modern Patch")                  */
-    { R"(\\nfs3\.exe$)", {{
-      { "d3d8.batching",                    "True" },
-    }} },
     /* Need for Speed: High Stakes / Road         *
      * Challenge (with the "Modern Patch") -      *
      * Won't actually render anything in game     *
@@ -1232,7 +1223,6 @@ namespace dxvk {
     { R"(\\nfs4\.exe$)", {{
       { "d3d9.memoryTrackTest",             "True" },
       { "d3d9.maxAvailableMemory",          "1024" },
-      { "d3d8.batching",                    "True" },
     }} },
     /* Need for Speed: Hot Pursuit 2              */
     { R"(\\NFSHP2\.exe$)", {{
