@@ -7,7 +7,6 @@
 #include "d3d8_state_block.h"
 #include "d3d8_util.h"
 #include "d3d8_caps.h"
-#include "d3d8_batch.h"
 
 #include "../d3d9/d3d9_bridge.h"
 
@@ -42,8 +41,6 @@ namespace dxvk {
             HWND                          hFocusWindow,
             DWORD                         BehaviorFlags,
             D3DPRESENT_PARAMETERS*        pParams);
-
-    ~D3D8Device();
 
     HRESULT STDMETHODCALLTYPE TestCooperativeLevel();
 
@@ -367,20 +364,9 @@ namespace dxvk {
     }
 
     inline bool ShouldRecord() { return m_recorder != nullptr; }
-    inline bool ShouldBatch()  { return m_batcher  != nullptr; }
 
     D3D8DeviceLock LockDevice() {
       return m_multithread.acquire();
-    }
-
-    /**
-     * Marks any state change in the device, so we can signal
-     * the batcher to emit draw calls. StateChange should be
-     * called immediately before changing any D3D9 state.
-     */
-    inline void StateChange() {
-      if (unlikely(ShouldBatch()))
-        m_batcher->StateChange();
     }
 
     inline void ResetState() {
@@ -455,7 +441,6 @@ namespace dxvk {
     DWORD                                     m_recorderToken = 0;
     DWORD                                     m_token    = 0;
     std::unordered_map<DWORD, D3D8StateBlock> m_stateBlocks;
-    D3D8Batcher*                              m_batcher  = nullptr;
 
     struct D3D8VBO {
       Com<D3D8VertexBuffer, false>  buffer = nullptr;

@@ -30,14 +30,6 @@ namespace dxvk {
 
     ResetState();
     RecreateBackBuffersAndAutoDepthStencil();
-
-    if (m_d3d8Options.batching)
-      m_batcher = new D3D8Batcher(this, GetD3D9());
-  }
-
-  D3D8Device::~D3D8Device() {
-    if (m_batcher)
-      delete m_batcher;
   }
 
   HRESULT STDMETHODCALLTYPE D3D8Device::GetInfo(DWORD DevInfoID, void* pDevInfoStruct, DWORD DevInfoStructSize) {
@@ -204,8 +196,6 @@ namespace dxvk {
     if (unlikely(FAILED(res)))
       return res;
 
-    StateChange();
-
     m_presentParams = *pPresentationParameters;
     ResetState();
 
@@ -226,10 +216,6 @@ namespace dxvk {
     const RGNDATA* pDirtyRegion) {
     D3D8DeviceLock lock = LockDevice();
 
-    if (unlikely(ShouldBatch()))
-      m_batcher->EndFrame();
-
-    StateChange();
     return GetD3D9()->Present(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion);
   }
 
@@ -267,7 +253,6 @@ namespace dxvk {
   }
 
   void STDMETHODCALLTYPE D3D8Device::SetGammaRamp(DWORD Flags, const D3DGAMMARAMP* pRamp) {
-    StateChange();
     GetD3D9()->SetGammaRamp(0, Flags, reinterpret_cast<const d3d9::D3DGAMMARAMP*>(pRamp));
   }
 
@@ -434,11 +419,6 @@ namespace dxvk {
               && Pool == D3DPOOL_DEFAULT
               && (Usage & D3DUSAGE_WRITEONLY)))
       Usage |= D3DUSAGE_DYNAMIC;
-
-    if (unlikely(ShouldBatch())) {
-      *ppVertexBuffer = m_batcher->CreateVertexBuffer(Length, Usage, FVF, Pool);
-      return D3D_OK;
-    }
 
     Com<d3d9::IDirect3DVertexBuffer9> pVertexBuffer9;
     HRESULT res = GetD3D9()->CreateVertexBuffer(
@@ -637,7 +617,6 @@ namespace dxvk {
     D3D8Texture2D* src = static_cast<D3D8Texture2D*>(pSourceTexture);
     D3D8Texture2D* dst = static_cast<D3D8Texture2D*>(pDestinationTexture);
 
-    StateChange();
     return GetD3D9()->UpdateTexture(D3D8Texture2D::GetD3D9Nullable(src), D3D8Texture2D::GetD3D9Nullable(dst));
   }
 
@@ -647,7 +626,6 @@ namespace dxvk {
 
     Com<D3D8Surface> surf = static_cast<D3D8Surface*>(pDestSurface);
 
-    StateChange();
     // This actually gets a copy of the front buffer and writes it to pDestSurface
     return GetD3D9()->GetFrontBufferData(0, D3D8Surface::GetD3D9Nullable(surf));
   }
@@ -660,10 +638,8 @@ namespace dxvk {
     if (pRenderTarget != nullptr) {
       D3D8Surface* surf = static_cast<D3D8Surface*>(pRenderTarget);
 
-      // This will always be a state change and needs to be forwarded to
-      // D3D9, even when the same render target is set, as the viewport
-      // needs to be readjusted and reset.
-      StateChange();
+      // Always needs to be forwarded to D3D9, even when the same render
+      // target is set, as the viewport needs to be readjusted and reset.
       res = GetD3D9()->SetRenderTarget(0, D3D8Surface::GetD3D9Nullable(surf));
       if (unlikely(FAILED(res)))
         return res;
@@ -692,7 +668,6 @@ namespace dxvk {
         return D3DERR_INVALIDCALL;
     }
 
-    StateChange();
     res = GetD3D9()->SetDepthStencilSurface(D3D8Surface::GetD3D9Nullable(zStencil));
 
     if (unlikely(FAILED(res))) return res;
@@ -751,7 +726,6 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D8Device::EndScene() {
-    StateChange();
     return GetD3D9()->EndScene();
   }
 
@@ -762,12 +736,10 @@ namespace dxvk {
           D3DCOLOR Color,
           float    Z,
           DWORD    Stencil) {
-    StateChange();
     return GetD3D9()->Clear(Count, pRects, Flags, Color, Z, Stencil);
   }
 
   HRESULT STDMETHODCALLTYPE D3D8Device::SetTransform(D3DTRANSFORMSTATETYPE State, const D3DMATRIX* pMatrix) {
-    StateChange();
     return GetD3D9()->SetTransform(d3d9::D3DTRANSFORMSTATETYPE(State), pMatrix);
   }
 
@@ -776,7 +748,6 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D8Device::MultiplyTransform(D3DTRANSFORMSTATETYPE TransformState, const D3DMATRIX* pMatrix) {
-    StateChange();
     return GetD3D9()->MultiplyTransform(d3d9::D3DTRANSFORMSTATETYPE(TransformState), pMatrix);
   }
 
@@ -814,7 +785,6 @@ namespace dxvk {
       }
     }
 
-    StateChange();
     return GetD3D9()->SetViewport(reinterpret_cast<const d3d9::D3DVIEWPORT9*>(pViewport));
   }
 
@@ -824,7 +794,6 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D8Device::SetMaterial(const D3DMATERIAL8* pMaterial) {
-    StateChange();
     return GetD3D9()->SetMaterial(reinterpret_cast<const d3d9::D3DMATERIAL9*>(pMaterial));
   }
 
@@ -833,7 +802,6 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D8Device::SetLight(DWORD Index, const D3DLIGHT8* pLight) {
-    StateChange();
     return GetD3D9()->SetLight(Index, reinterpret_cast<const d3d9::D3DLIGHT9*>(pLight));
   }
 
@@ -842,7 +810,6 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D8Device::LightEnable(DWORD Index, BOOL Enable) {
-    StateChange();
     return GetD3D9()->LightEnable(Index, Enable);
   }
 
@@ -851,7 +818,6 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D8Device::SetClipPlane(DWORD Index, const float* pPlane) {
-    StateChange();
     return GetD3D9()->SetClipPlane(Index, pPlane);
   }
 
@@ -914,8 +880,6 @@ namespace dxvk {
     // Applications cannot apply a state block while another is being recorded
     if (unlikely(ShouldRecord()))
       return D3DERR_INVALIDCALL;
-
-    StateChange();
 
     auto stateBlockIter = m_stateBlocks.find(Token);
     if (unlikely(stateBlockIter == m_stateBlocks.end())) {
@@ -992,7 +956,6 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D8Device::SetClipStatus(const D3DCLIPSTATUS8* pClipStatus) {
-    StateChange();
     return GetD3D9()->SetClipStatus(reinterpret_cast<const d3d9::D3DCLIPSTATUS9*>(pClipStatus));
   }
 
@@ -1050,7 +1013,6 @@ namespace dxvk {
     if (unlikely(m_textures[Stage] == tex))
       return D3D_OK;
 
-    StateChange();
     HRESULT res = GetD3D9()->SetTexture(Stage, D3D8Texture2D::GetD3D9Nullable(tex));
     if (unlikely(FAILED(res)))
       return res;
@@ -1087,7 +1049,6 @@ namespace dxvk {
         return D3D_OK;
     }
 
-    StateChange();
     if (stateType != -1u) {
       // if the type has been remapped to a sampler state type:
       return GetD3D9()->SetSamplerState(Stage, stateType, Value);
@@ -1101,7 +1062,6 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D8Device::SetPaletteEntries(UINT PaletteNumber, const PALETTEENTRY* pEntries) {
-    StateChange();
     return GetD3D9()->SetPaletteEntries(PaletteNumber, pEntries);
   }
 
@@ -1110,7 +1070,6 @@ namespace dxvk {
   }
 
   HRESULT STDMETHODCALLTYPE D3D8Device::SetCurrentTexturePalette(UINT PaletteNumber) {
-    StateChange();
     return GetD3D9()->SetCurrentTexturePalette(PaletteNumber);
   }
 
@@ -1123,9 +1082,6 @@ namespace dxvk {
           UINT             StartVertex,
           UINT             PrimitiveCount) {
     D3D8DeviceLock lock = LockDevice();
-
-    if (unlikely(ShouldBatch()))
-      return m_batcher->DrawPrimitive(PrimitiveType, StartVertex, PrimitiveCount);
 
     return GetD3D9()->DrawPrimitive(
       static_cast<d3d9::D3DPRIMITIVETYPE>(PrimitiveType),
@@ -1158,8 +1114,6 @@ namespace dxvk {
           UINT             VertexStreamZeroStride) {
     D3D8DeviceLock lock = LockDevice();
 
-    StateChange();
-
     // Stream 0 is set to null by this call
     m_streams[0] = D3D8VBO {nullptr, 0};
 
@@ -1180,8 +1134,6 @@ namespace dxvk {
     const void*            pVertexStreamZeroData,
           UINT             VertexStreamZeroStride) {
     D3D8DeviceLock lock = LockDevice();
-
-    StateChange();
 
     // Stream 0 and the index buffer are set to null by this call
     m_streams[0] = D3D8VBO {nullptr, 0};
@@ -1221,7 +1173,6 @@ namespace dxvk {
           DWORD StartRegister,
     const void* pConstantData,
           DWORD ConstantCount) {
-    StateChange();
     // ConstantCount is actually the same as Vector4fCount
     return GetD3D9()->SetVertexShaderConstantF(StartRegister, reinterpret_cast<const float*>(pConstantData), ConstantCount);
   }
@@ -1246,9 +1197,6 @@ namespace dxvk {
     HRESULT res = GetD3D9()->SetStreamSource(StreamNumber, D3D8VertexBuffer::GetD3D9Nullable(buffer), 0, Stride);
     if (unlikely(FAILED(res)))
       return res;
-
-    if (unlikely(ShouldBatch()))
-      m_batcher->SetStream(StreamNumber, buffer, Stride);
 
     m_streams[StreamNumber].buffer = buffer;
     // The previous stride is preserved if pStreamData is NULL
@@ -1297,9 +1245,6 @@ namespace dxvk {
     if (unlikely(FAILED(res)))
       return res;
 
-    if (unlikely(ShouldBatch()))
-      m_batcher->SetIndices(buffer, BaseVertexIndex);
-
     m_indices = buffer;
     // used by DrawIndexedPrimitive
     m_baseVertexIndex = BaseVertexIndex;
@@ -1331,7 +1276,6 @@ namespace dxvk {
           DWORD StartRegister,
     const void* pConstantData,
           DWORD ConstantCount) {
-    StateChange();
     // ConstantCount is actually the same as Vector4fCount
     return GetD3D9()->SetPixelShaderConstantF(StartRegister, reinterpret_cast<const float*>(pConstantData), ConstantCount);
   }
@@ -1409,17 +1353,6 @@ namespace dxvk {
           Logger::warn("D3D8Device::SetRenderState: Unimplemented render state D3DRS_PATCHSEGMENTS");
 
         return GetD3D9()->SetNPatchMode(bit::cast<float>(Value));
-    }
-
-    // Skip GetRenderState() calls for state
-    // comparisons if the batcher isn't used.
-    if (unlikely(ShouldBatch())) {
-      DWORD value;
-      // Value at this point is converted for use with D3D9,
-      // so we need to compare it against D3D9 directly.
-      HRESULT res = GetD3D9()->GetRenderState(State9, &value);
-      if (likely(SUCCEEDED(res)) && value != Value)
-        StateChange();
     }
 
     // This call will never fail
@@ -1558,8 +1491,6 @@ namespace dxvk {
       if (unlikely(!info))
         return D3DERR_INVALIDCALL;
 
-      StateChange();
-
       GetD3D9()->SetVertexDeclaration(info->pVertexDecl.ptr());
       res = GetD3D9()->SetVertexShader(info->pVertexShader.ptr());
       if (unlikely(FAILED(res)))
@@ -1567,8 +1498,6 @@ namespace dxvk {
 
       m_currentVertexShader = Handle;
     } else if (m_currentVertexShader != Handle) {
-      StateChange();
-
       //GetD3D9()->SetVertexDeclaration(nullptr);
       GetD3D9()->SetVertexShader(nullptr);
       res = GetD3D9()->SetFVF(Handle);
@@ -1745,7 +1674,6 @@ namespace dxvk {
     }
 
     if (!Handle) {
-      StateChange();
       m_currentPixelShader = 0;
       return GetD3D9()->SetPixelShader(nullptr);
     }
@@ -1755,7 +1683,6 @@ namespace dxvk {
     if (unlikely(!pPixelShader))
       return D3DERR_INVALIDCALL;
 
-    StateChange();
     HRESULT res = GetD3D9()->SetPixelShader(pPixelShader);
     if (unlikely(FAILED(res)))
       return res;
