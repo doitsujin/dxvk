@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cmath>
+#include <cstddef>
+#include <type_traits>
 
 namespace dxvk {
   
@@ -16,7 +18,11 @@ namespace dxvk {
   
   template<typename T, typename U = T>
   constexpr T align(T what, U to) {
-    return (what + to - 1) & ~(to - 1);
+    // Do the arithmetic in the common type: with a 64-bit `what` and a
+    // 32-bit `to`, ~(to - 1) would otherwise be computed in 32 bits and
+    // zero-extended, clearing the upper half of the result.
+    using C = std::common_type_t<T, U>;
+    return T((C(what) + C(to) - 1) & ~(C(to) - 1));
   }
 
   template<typename T, typename U = T>
