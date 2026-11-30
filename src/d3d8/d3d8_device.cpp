@@ -1064,11 +1064,9 @@ namespace dxvk {
           DWORD                    Stage,
           D3DTEXTURESTAGESTATETYPE Type,
           DWORD*                   pValue) {
-    d3d9::D3DSAMPLERSTATETYPE stateType = GetSamplerStateType9(Type);
-
-    if (stateType != -1u) {
+    if (auto stateType = GetSamplerStateType9(Type)) {
       // if the type has been remapped to a sampler state type:
-      return GetD3D9()->GetSamplerState(Stage, stateType, pValue);
+      return GetD3D9()->GetSamplerState(Stage, *stateType, pValue);
     } else {
       return GetD3D9()->GetTextureStageState(Stage, static_cast<d3d9::D3DTEXTURESTAGESTATETYPE>(Type), pValue);
     }
@@ -1078,7 +1076,7 @@ namespace dxvk {
           DWORD                    Stage,
           D3DTEXTURESTAGESTATETYPE Type,
           DWORD                    Value) {
-    d3d9::D3DSAMPLERSTATETYPE stateType = GetSamplerStateType9(Type);
+    auto stateType = GetSamplerStateType9(Type);
 
     if (unlikely(m_d3d8Options.shadowPerspectiveDivide && Type == D3DTSS_TEXTURETRANSFORMFLAGS)) {
       // Splinter Cell: Ignore requests to change texture transform flags
@@ -1088,9 +1086,9 @@ namespace dxvk {
     }
 
     StateChange();
-    if (stateType != -1u) {
+    if (stateType) {
       // if the type has been remapped to a sampler state type:
-      return GetD3D9()->SetSamplerState(Stage, stateType, Value);
+      return GetD3D9()->SetSamplerState(Stage, *stateType, Value);
     } else {
       return GetD3D9()->SetTextureStageState(Stage, static_cast<d3d9::D3DTEXTURESTAGESTATETYPE>(Type), Value);
     }

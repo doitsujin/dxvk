@@ -4,6 +4,7 @@
 #include "d3d8_format.h"
 #include "d3d8_options.h"
 
+#include <optional>
 #include <utility>
 
 namespace dxvk {
@@ -168,8 +169,8 @@ namespace dxvk {
   }
 
   // If this D3DTEXTURESTAGESTATETYPE has been remapped to a d3d9::D3DSAMPLERSTATETYPE
-  // it will be returned, otherwise returns -1u
-  inline d3d9::D3DSAMPLERSTATETYPE GetSamplerStateType9(const D3DTEXTURESTAGESTATETYPE StageType) {
+  // it will be returned, otherwise returns std::nullopt
+  inline std::optional<d3d9::D3DSAMPLERSTATETYPE> GetSamplerStateType9(const D3DTEXTURESTAGESTATETYPE StageType) {
     switch (StageType) {
       // 13-21:
       case D3DTSS_ADDRESSU:       return d3d9::D3DSAMP_ADDRESSU;
@@ -183,7 +184,7 @@ namespace dxvk {
       case D3DTSS_MAXANISOTROPY:  return d3d9::D3DSAMP_MAXANISOTROPY;
       // 25:
       case D3DTSS_ADDRESSW:       return d3d9::D3DSAMP_ADDRESSW;
-      default:                    return d3d9::D3DSAMPLERSTATETYPE(-1u);
+      default:                    return std::nullopt;
     }
   }
 
