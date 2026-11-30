@@ -152,7 +152,7 @@ namespace dxvk {
           uavType.addStructMember(ir::ScalarType::eU32);
 
           builder.add(ir::Op::DebugMemberName(uav, memberIndex,
-            str::format("unused" + (unusedCount++)).c_str()));
+            str::format("unused", unusedCount++).c_str()));
         }
       }
 
