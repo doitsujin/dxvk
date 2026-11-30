@@ -212,7 +212,7 @@ namespace dxvk {
     if (Enable)
       light.isValid = true;
 
-    m_captures.lightEnabledChanges.set(Index, true);
+    m_captures.AddLightEnable(Index);
     m_captures.flags.set(D3D9CapturedStateFlag::Lights);
     return D3D_OK;
   }
@@ -551,7 +551,9 @@ namespace dxvk {
       m_captures.flags.set(D3D9CapturedStateFlag::VertexDecl);
       m_captures.flags.set(D3D9CapturedStateFlag::StreamFreq);
       m_captures.flags.set(D3D9CapturedStateFlag::Lights);
-      m_captures.lightEnabledChanges.setN(m_deviceState->lights.size());
+
+      for (size_t i = 0u; i < m_deviceState->lights.size(); i++)
+        m_captures.AddLightEnable(i);
 
       for (uint32_t i = 0; i < caps::MaxStreams; i++)
         m_captures.streamFreq.set(i, true);

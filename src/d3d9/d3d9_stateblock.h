@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <vector>
+
 #include "d3d9_device_child.h"
 #include "d3d9_device.h"
 #include "d3d9_state.h"
@@ -63,7 +66,12 @@ namespace dxvk {
       bit::bitset<caps::MaxOtherConstants>              bConsts;
     } psConsts;
 
-    bit::bitvector                                      lightEnabledChanges;
+    small_vector<uint32_t, 8> lightsEnabled;
+
+    void AddLightEnable(uint32_t index) {
+      if (std::find(lightsEnabled.begin(), lightsEnabled.end(), index) == lightsEnabled.end())
+        lightsEnabled.push_back(index);
+    }
   };
 
   enum class D3D9StateBlockType : uint8_t {
@@ -327,13 +335,9 @@ namespace dxvk {
           dst->SetLight(i, &src->lights[i].light);
         }
 
-        for (uint32_t i = 0; i < m_captures.lightEnabledChanges.dwordCount(); i++) {
-          for (uint32_t consts : bit::BitMask(m_captures.lightEnabledChanges.dword(i))) {
-            uint32_t idx = i * 32 + consts;
-
-            if (idx < src->lights.size())
-              dst->LightEnable(idx, src->lights[idx].isEnabled);
-          }
+        for (auto idx : m_captures.lightsEnabled) {
+          if (idx < src->lights.size())
+            dst->LightEnable(idx, src->lights[idx].isEnabled);
         }
       }
     }
