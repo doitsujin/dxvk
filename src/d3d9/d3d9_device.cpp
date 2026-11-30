@@ -1363,30 +1363,42 @@ namespace dxvk {
 
       if (unlikely(m_inScene))
         return D3DERR_INVALIDCALL;
+
+      if (unlikely(srcCopyExtent != srcExtent || dstCopyExtent != dstExtent))
+        return D3DERR_INVALIDCALL;
     }
 
+    // When the documentation says 'Stretching is not supported', that means StretchRect in general.
+    // When it says 'You many not stretch between source and destination rectangles' that means different rectangle sizes.
+    // (our stretch bool)
+
+    if (unlikely(pSourceSurface == pDestSurface))
+      return D3DERR_INVALIDCALL;
+
+    // Using an offscreen plain surface as the destination is only valid if the source is also an offscreen plain surface.
+    // The only way to get a surface with resource type D3DRTYPE_SURFACE without USAGE_RT or USAGE_DS is CreateOffscreenPlainSurface.
+    bool srcIsOffscreenPlainSurface = srcIsSurface && !srcHasAttachmentUsage;
+    bool dstIsOffscreenPlainSurface = dstIsSurface && !dstHasAttachmentUsage;
+    if (unlikely(dstIsOffscreenPlainSurface && !srcIsOffscreenPlainSurface))
+      return D3DERR_INVALIDCALL;
+
     if (stretch) {
-      if (unlikely(pSourceSurface == pDestSurface))
+      // Stretching between source and destination rectangles isn't allowed if either format is a compressed format.
+      if (unlikely(srcFormatInfo->flags.test(DxvkFormatFlag::BlockCompressed) || dstFormatInfo->flags.test(DxvkFormatFlag::BlockCompressed)))
         return D3DERR_INVALIDCALL;
 
-      // The docs say that stretching is only allowed if the destination is either a render target surface or a render target texture.
-      // However in practice, using an offscreen plain surface in D3DPOOL_DEFAULT as the destination works fine.
-      // Using a texture without USAGE_RENDERTARGET as destination however does not.
-      if (unlikely(!dstIsSurface && !dstHasAttachmentUsage))
+      // Stretching between source and destination rectangles is only allowed if the DST (surface or texture) is a render target
+      if (unlikely(!dstHasAttachmentUsage))
         return D3DERR_INVALIDCALL;
     } else {
-      // D3D9Ex allows StretchRect to regular (non-RT) textures if it is a simple copy.
-      bool isCopy = m_d3dCompatibility.test(D3DCompatibility::D3D9Ex)
+      // D3D9Ex allows StretchRect to regular (non-RT) textures if it is a simple copy. (not in the documentation but works in practice)
+      bool isFullCopy9Ex = m_d3dCompatibility.test(D3DCompatibility::D3D9Ex)
         && pSourceRect == nullptr && pDestRect == nullptr // Yes, the rects have to be null. Even passing a rect that is the same size as the texture is invalid.
         && srcTextureInfo->Desc()->Format == dstTextureInfo->Desc()->Format;
 
-      // Non-stretching copies are only allowed if:
-      // - the destination is either a render target surface or a render target texture
-      // - both destination and source are depth stencil surfaces
-      // - both destination and source are offscreen plain surfaces.
-      // The only way to get a surface with resource type D3DRTYPE_SURFACE without USAGE_RT or USAGE_DS is CreateOffscreenPlainSurface.
-      if (unlikely((!dstHasAttachmentUsage && (!dstIsSurface || !srcIsSurface || srcHasAttachmentUsage)) &&
-                                               !m_d3dCompatibility.test(D3DCompatibility::D3D8) && !isCopy))
+      // Allow textures as DST only if it's a full copy (see above)
+      // or if the src is an offscreen plain surface. (Allowed on D3D8 drivers, so just allow it.)
+      if (unlikely(!dstIsSurface && !dstHasAttachmentUsage && !isFullCopy9Ex && !srcIsOffscreenPlainSurface))
         return D3DERR_INVALIDCALL;
     }
 
