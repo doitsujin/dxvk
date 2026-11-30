@@ -16,12 +16,12 @@ namespace dxvk {
   
   template<typename T, typename U = T>
   constexpr T align(T what, U to) {
-    return (what + to - 1) & ~(to - 1);
+    return (what + to - 1) & ~T(to - 1);
   }
 
   template<typename T, typename U = T>
   constexpr T alignDown(T what, U to) {
-    return (what / to) * to;
+    return (what / to) * T(to);
   }
 
   // Equivalent of std::clamp for use with floating point numbers
