@@ -6374,7 +6374,6 @@ namespace dxvk {
     std::array<VkFormat, MaxNumRenderTargets> colorFormats = { };
     std::array<VkClearAttachment, MaxNumRenderTargets> lateClears = { };
 
-    bool hasMipmappedRt = false;
     bool hasInputAttachmentRt = false;
 
     for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
@@ -6410,8 +6409,6 @@ namespace dxvk {
         }
 
         colorInfoCount = i + 1;
-
-        hasMipmappedRt |= colorTarget.view->image()->info().mipLevels > 1u;
 
         if ((colorTarget.view->image()->info().usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)
          && m_device->features().khrUnifiedImageLayouts.unifiedImageLayouts) {
@@ -6529,7 +6526,7 @@ namespace dxvk {
       // resolve, discard and clear commands can modify render pass ops.
       m_flags.set(DxvkContextFlag::GpRenderPassSecondaryCmd);
 
-      renderingInfo.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      renderingInfo.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
 
       m_cmd->beginSecondaryCommandBuffer(inheritance);
     } else {
