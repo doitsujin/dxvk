@@ -5,6 +5,7 @@
 #include "d3d9_volume.h"
 #include "d3d9_util.h"
 
+#include <cstddef>
 #include <vector>
 #include <list>
 #include <mutex>
@@ -18,7 +19,9 @@ namespace dxvk {
 
   public:
 
-    using SubresourceData = std::aligned_storage_t<sizeof(SubresourceType), alignof(SubresourceType)>;
+    struct alignas(SubresourceType) SubresourceData {
+      std::byte data[sizeof(SubresourceType)];
+    };
 
     D3D9BaseTexture(
             D3D9DeviceEx*             pDevice,
