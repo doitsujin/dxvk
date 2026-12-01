@@ -23,11 +23,11 @@ namespace dxvk {
   class D3D9VkExtSwapchain final : public ID3D9VkExtSwapchain {
   public:
     D3D9VkExtSwapchain(D3D9SwapChainEx *pSwapChain);
-    
+
     ULONG STDMETHODCALLTYPE AddRef();
-    
+
     ULONG STDMETHODCALLTYPE Release();
-    
+
     HRESULT STDMETHODCALLTYPE QueryInterface(
             REFIID                  riid,
             void**                  ppvObject);
@@ -162,7 +162,7 @@ namespace dxvk {
     D3D9WindowContext*        m_wctx = nullptr;
 
     std::vector<Com<D3D9Surface, false>> m_backBuffers;
-    
+
     RECT                      m_srcRect;
     RECT                      m_dstRect;
     VkExtent2D                m_swapchainExtent = { 0u, 0u };
@@ -211,7 +211,7 @@ namespace dxvk {
     uint32_t GetActualFrameLatency();
 
     VkSurfaceFormatKHR GetSurfaceFormat();
-    
+
     void NormalizePresentParameters(D3DPRESENT_PARAMETERS* pPresentParams);
 
     void UpdateWindowedRefreshRate();
@@ -219,13 +219,13 @@ namespace dxvk {
     HRESULT EnterFullscreenMode(
             D3DPRESENT_PARAMETERS*  pPresentParams,
       const D3DDISPLAYMODEEX*       pFullscreenDisplayMode);
-    
+
     HRESULT LeaveFullscreenMode();
-    
+
     HRESULT ChangeDisplayMode(
             D3DPRESENT_PARAMETERS*  pPresentParams,
       const D3DDISPLAYMODEEX*       pFullscreenDisplayMode);
-    
+
     HRESULT RestoreDisplayMode(HMONITOR hMonitor);
 
     void UpdatePresentRegion(const RECT* pSourceRect, const RECT* pDestRect);
