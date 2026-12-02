@@ -469,6 +469,14 @@ namespace dxvk {
     dstTexInfo->SetNeedsReadback(dst->GetSubresource(), true);
     m_parent->TrackTextureMappingBufferSequenceNumber(dstTexInfo, dst->GetSubresource());
 
+    if (dstTexInfo->GetImportedPointer() != nullptr) {
+      // See D3D9Device::GetRenderTargetData
+      Logger::warn("Stalling in GetFrontBufferData because we have to sync an imported pointer.");
+      m_parent->WaitForResource(*dstTexInfo->GetBuffer(), dstTexInfo->GetMappingBufferSequenceNumber(dst->GetSubresource()), D3DLOCK_READONLY);
+      dstTexInfo->CopyBufferToImportedPointer();
+      dstTexInfo->SetNeedsReadback(dst->GetSubresource(), false);
+    }
+
     return D3D_OK;
   }
 
