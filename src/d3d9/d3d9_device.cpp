@@ -1222,6 +1222,15 @@ namespace dxvk {
     dstTexInfo->SetNeedsReadback(dst->GetSubresource(), true);
     TrackTextureMappingBufferSequenceNumber(dstTexInfo, dst->GetSubresource());
 
+    if (dstTexInfo->GetImportedPointer() != nullptr) {
+      // D3D9 applications using this don't lock the destination surface for synchronization. (Launcher for Warhammer 40k Darktide)
+      // So we have to block here and sync the contents.
+      Logger::warn("Stalling in GetRenderTargetData because we have to sync an imported pointer.");
+      WaitForResource(*dstTexInfo->GetBuffer(), dstTexInfo->GetMappingBufferSequenceNumber(dst->GetSubresource()), D3DLOCK_READONLY);
+      dstTexInfo->CopyBufferToImportedPointer();
+      dstTexInfo->SetNeedsReadback(dst->GetSubresource(), false);
+    }
+
     return D3D_OK;
   }
 
