@@ -429,10 +429,6 @@ namespace dxvk {
                                     | D3DCAPS2_DYNAMICTEXTURES
                                     | D3DCAPS2_CANAUTOGENMIPMAP;
 
-    // Only 9Ex devices advertise D3DCAPS2_CANSHARERESOURCE
-    if (isExtended)
-      pCaps->Caps2                 |= D3DCAPS2_CANSHARERESOURCE;
-
     // Caps 3
     pCaps->Caps3                    = D3DCAPS3_ALPHA_FULLSCREEN_FLIP_OR_DISCARD
                                     | D3DCAPS3_LINEAR_TO_SRGB_PRESENTATION
