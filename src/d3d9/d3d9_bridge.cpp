@@ -65,7 +65,14 @@ namespace dxvk {
     // If pSourceRectsArray is NULL, then the entire surface is copied
     RECT rect = { 0, 0, int32_t(srcTexLevelExtent.width), int32_t(srcTexLevelExtent.height) };
     POINT point = { 0, 0 };
+
     if (pSourceRectsArray == nullptr) {
+      if (pDestPointsArray == nullptr) {
+        // Only allow dst < src if both srcRects and dstPoints are null
+        rect.right = int32_t(std::min(srcTexLevelExtent.width, dstTexLevelExtent.width));
+        rect.bottom = int32_t(std::min(srcTexLevelExtent.height, dstTexLevelExtent.height));
+      }
+
       cRects = 1;
       pSourceRectsArray = &rect;
       pDestPointsArray = &point;
