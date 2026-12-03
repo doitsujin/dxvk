@@ -4670,14 +4670,19 @@ namespace dxvk {
     DWORD oldUsage = oldTexture != nullptr ? oldTexture->Desc()->Usage : 0;
     DWORD newUsage = newTexture != nullptr ? newTexture->Desc()->Usage : 0;
     DWORD combinedUsage = oldUsage | newUsage;
+
+    // Compare formats before TextureChangePrivate: it drops the old texture's
+    // private reference and may destroy it if the app already released it.
+    bool formatChanged = !oldTexture || !newTexture
+      || oldTexture->Desc()->Format != newTexture->Desc()->Format;
+
     TextureChangePrivate(m_state.textures[StateSampler], pTexture);
     m_textureSlotTracking.textureDirty |= 1u << StateSampler;
     UpdateTextureBitmasks(StateSampler, combinedUsage);
 
     // If the texture format changes and the corresponding sampler uses
     // border colors, we may need to update the border color swizzle
-    if ((!oldTexture || !newTexture || oldTexture->Desc()->Format != newTexture->Desc()->Format)
-      && SamplerUsesBorderColor(StateSampler))
+    if (formatChanged && SamplerUsesBorderColor(StateSampler))
         m_textureSlotTracking.samplerStateDirty |= 1u << StateSampler;
 
     return D3D_OK;
