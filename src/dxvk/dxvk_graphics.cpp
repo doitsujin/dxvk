@@ -1413,6 +1413,9 @@ namespace dxvk {
       libraries.push_back(key.foLibrary->getHandle());
 
       flags.flags |= fs.linkFlags;
+    } else if (m_device->adapter()->matchesDriver(VK_DRIVER_ID_MESA_TURNIP)) {
+      // Some drivers don't like linking pre-raster-only pipelines
+      return VK_NULL_HANDLE;
     }
 
     VkPipelineLibraryCreateInfoKHR libInfo = { VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR };
