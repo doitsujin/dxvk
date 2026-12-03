@@ -1333,7 +1333,11 @@ namespace dxvk {
     if (EmulatedInterface != __uuidof(ID3D10Device)
      && EmulatedInterface != __uuidof(ID3D10Device1)
      && EmulatedInterface != __uuidof(ID3D11Device)
-     && EmulatedInterface != __uuidof(ID3D11Device1))
+     && EmulatedInterface != __uuidof(ID3D11Device1)
+     && EmulatedInterface != __uuidof(ID3D11Device2)
+     && EmulatedInterface != __uuidof(ID3D11Device3)
+     && EmulatedInterface != __uuidof(ID3D11Device4)
+     && EmulatedInterface != __uuidof(ID3D11Device5))
       return E_INVALIDARG;
 
     D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL();
