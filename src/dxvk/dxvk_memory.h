@@ -224,6 +224,7 @@ namespace dxvk {
     DxvkMemoryPool    devicePool;
     DxvkMemoryPool    mappedPool;
 
+    DxvkResourceAllocationList dedicatedAllocations;
     DxvkSharedAllocationCache* sharedCache = nullptr;
   };
 
