@@ -2808,28 +2808,30 @@ namespace dxvk {
 
     // Check the old previous chunk to evict unused resources right
     // away, and then advance to the next available chunk if possible
-    std::array<uint32_t, 2u> chunkIndices = { pool.nextEvictChunk, ~0u };
+    small_vector<uint32_t, 2u> chunkIndices;
+    chunkIndices.push_back(pool.nextEvictChunk);
 
     pool.nextEvictChunk += 1u;
-    pool.nextEvictChunk %= pool.chunks.size();
+    pool.nextEvictChunk %= (pool.chunks.size() + 1u);
 
-    if (chunkIndices[0u] != pool.nextEvictChunk)
-      chunkIndices[1u] = pool.nextEvictChunk;
+    chunkIndices.push_back(pool.nextEvictChunk);
 
     std::optional<uint32_t> evictedChunk;
 
     for (auto chunkIndex : chunkIndices) {
-      if (chunkIndex >= pool.chunks.size())
-        continue;
-
       std::unique_lock lock(m_resourceMutex);
-      auto& chunk = pool.chunks[chunkIndex];
+
+      bool isDedicatedAllocationList = chunkIndex >= pool.chunks.size();
+
+      const auto& allocationList = isDedicatedAllocationList
+        ? type.dedicatedAllocations
+        : pool.chunks[chunkIndex].allocations;
 
       // Scan resources and mark everything for eviction. If a demoted
       // resource hasn't been reactivated, evict it to system memory.
       VkDeviceSize memoryEvicted = 0u;
 
-      for (auto a : chunk.allocations) {
+      for (auto a : allocationList) {
         if (!a->flags().test(DxvkAllocationFlag::CanMove))
           continue;
 
@@ -2849,9 +2851,12 @@ namespace dxvk {
           if (m_relocations.addResource(std::move(resource), a, DxvkAllocationMode::NoDeviceMemory, true))
             memoryEvicted += a->getMemoryInfo().size;
         }
+
+        if (isDedicatedAllocationList && memoryEvicted >= pool.maxChunkSize)
+          break;
       }
 
-      if (memoryEvicted && !evictedChunk)
+      if (memoryEvicted && !evictedChunk && !isDedicatedAllocationList)
         evictedChunk = std::make_optional(chunkIndex);
     }
 
