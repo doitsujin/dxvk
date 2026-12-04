@@ -1664,8 +1664,12 @@ namespace dxvk {
     if (memory.buffer)
       allocation->m_flags.set(DxvkAllocationFlag::OwnsBuffer);
 
-    if (!(allocationInfo.properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && allocationInfo.resourceCookie)
+    if (!(allocationInfo.properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && allocationInfo.resourceCookie) {
       allocation->m_flags.set(DxvkAllocationFlag::CanMove);
+
+      if (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+        type.dedicatedAllocations.add(allocation);
+    }
 
     allocation->m_resourceCookie = allocationInfo.resourceCookie;
     allocation->m_memory = memory.memory;
@@ -1716,6 +1720,7 @@ namespace dxvk {
         if (unlikely(allocation->m_flags.test(DxvkAllocationFlag::OwnsMemory))) {
           // We free the actual allocation later, just update stats here.
           allocation->m_type->stats.memoryAllocated -= allocation->m_size;
+          allocation->m_type->dedicatedAllocations.remove(allocation);
         } else {
           DxvkMemoryPool& pool = allocation->m_mapPtr
             ? allocation->m_type->mappedPool
