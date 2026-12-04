@@ -11,24 +11,37 @@
 
 namespace dxvk {
 
-  void DxvkMemoryChunk::addAllocation(DxvkResourceAllocation* allocation) {
-    allocation->m_nextInChunk = allocationList;
-
-    if (allocationList)
-      allocationList->m_prevInChunk = allocation;
-
-    allocationList = allocation;
+  DxvkResourceAllocationList::iterator& DxvkResourceAllocationList::iterator::operator ++ () {
+    m_entry = m_entry->m_nextInChunk;
+    return *this;
   }
 
 
-  void DxvkMemoryChunk::removeAllocation(DxvkResourceAllocation* allocation) {
+  DxvkResourceAllocationList::iterator DxvkResourceAllocationList::iterator::operator ++ (int) {
+    iterator retval = *this;
+    m_entry = m_entry->m_nextInChunk;
+    return retval;
+  }
+
+
+  void DxvkResourceAllocationList::add(DxvkResourceAllocation* allocation) {
+    allocation->m_nextInChunk = m_head;
+
+    if (m_head)
+      m_head->m_prevInChunk = allocation;
+
+    m_head = allocation;
+  }
+
+
+  void DxvkResourceAllocationList::remove(DxvkResourceAllocation* allocation) {
     if (allocation->m_nextInChunk)
       allocation->m_nextInChunk->m_prevInChunk = allocation->m_prevInChunk;
 
     if (allocation->m_prevInChunk)
       allocation->m_prevInChunk->m_nextInChunk = allocation->m_nextInChunk;
-    else if (allocationList == allocation)
-      allocationList = allocation->m_nextInChunk;
+    else if (m_head == allocation)
+      m_head = allocation->m_nextInChunk;
 
     allocation->m_prevInChunk = nullptr;
     allocation->m_nextInChunk = nullptr;
@@ -1620,7 +1633,7 @@ namespace dxvk {
     }
 
     if (&pool == &type.devicePool)
-      chunk.addAllocation(allocation);
+      chunk.allocations.add(allocation);
 
     return allocation;
   }
@@ -1710,7 +1723,7 @@ namespace dxvk {
 
           if (!allocation->m_mapPtr) {
             uint32_t chunkIndex = allocation->m_address >> DxvkPageAllocator::ChunkAddressBits;
-            pool.chunks[chunkIndex].removeAllocation(allocation);
+            pool.chunks[chunkIndex].allocations.remove(allocation);
           }
 
           if (unlikely(pool.free(allocation->m_address, allocation->m_size))) {
@@ -2635,7 +2648,7 @@ namespace dxvk {
     // Iterate over the chunk's allocation list and look up resources
     std::unique_lock lock(m_resourceMutex);
 
-    for (auto a = pool.chunks[chunkIndex].allocationList; a; a = a->m_nextInChunk) {
+    for (auto a : pool.chunks[chunkIndex].allocations) {
       // If we can't find the resource by its cookie, it has probably
       // already been destroyed. This is fine since the allocation will
       // likely get freed soon anyway.
@@ -2769,7 +2782,7 @@ namespace dxvk {
           DxvkMemoryType&       type) {
     auto& pool = type.devicePool;
 
-    // Doing this on integrated graphics would be harmful, so don't'
+    // Doing this on integrated graphics would be harmful, so don't
     if (pool.chunks.empty() || !type.heap->enforceBudget)
       return;
 
@@ -2811,7 +2824,7 @@ namespace dxvk {
       // resource hasn't been reactivated, evict it to system memory.
       VkDeviceSize memoryEvicted = 0u;
 
-      for (auto a = chunk.allocationList; a; a = a->m_nextInChunk) {
+      for (auto a : chunk.allocations) {
         if (!a->flags().test(DxvkAllocationFlag::CanMove))
           continue;
 
