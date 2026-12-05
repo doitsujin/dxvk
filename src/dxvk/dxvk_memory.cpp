@@ -2832,7 +2832,8 @@ namespace dxvk {
       VkDeviceSize memoryEvicted = 0u;
 
       for (auto a : allocationList) {
-        if (!a->flags().test(DxvkAllocationFlag::CanMove))
+        if (!a->flags().test(DxvkAllocationFlag::CanMove)
+         || a->getMemoryInfo().size > pool.maxChunkSize)
           continue;
 
         // Look up resource by its cookie
