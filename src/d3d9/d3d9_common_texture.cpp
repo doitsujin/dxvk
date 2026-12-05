@@ -15,8 +15,10 @@ namespace dxvk {
           IUnknown*                 pInterface,
     const D3D9_COMMON_TEXTURE_DESC* pDesc,
           D3DRESOURCETYPE           ResourceType,
-          HANDLE*                   pSharedHandle)
-    : m_device(pDevice), m_desc(*pDesc), m_type(ResourceType), m_d3d9Interop(pInterface, this) {
+          HANDLE*                   pSharedHandle,
+          void*                     pImportedPointer)
+    : m_device(pDevice), m_desc(*pDesc), m_type(ResourceType), m_d3d9Interop(pInterface, this),
+      m_importedPointer(pImportedPointer) {
     if (m_desc.Format == D3D9Format::Unknown)
       m_desc.Format = (m_desc.Usage & D3DUSAGE_DEPTHSTENCIL)
                     ? D3D9Format::D24X8
@@ -322,6 +324,9 @@ namespace dxvk {
 
 
   void* D3D9CommonTexture::GetData(UINT Subresource) {
+    if (unlikely(m_importedPointer))
+      return m_importedPointer; // Importing a pointer is only supported for regular 2D textures with 1 mip level.
+
     if (unlikely(m_buffer))
       return m_buffer->mapPtr(m_memoryOffset[Subresource]);
 
@@ -366,7 +371,14 @@ namespace dxvk {
     m_buffer = m_device->GetDXVKDevice()->createBuffer(info, memType);
 
     if (Initialize) {
-      if (m_data)
+      if (m_importedPointer) {
+        // We only ever have one subresource with imported pointers
+        uint32_t unpaddedSize = GetSubresourceSize(0u);
+        std::memcpy(m_buffer->mapPtr(0u), m_importedPointer, unpaddedSize);
+
+        if (m_totalSize > unpaddedSize)
+          std::memset(m_buffer->mapPtr(unpaddedSize), 0u, m_totalSize - unpaddedSize);
+      } else if (m_data)
         std::memcpy(m_buffer->mapPtr(0), m_data.map(), m_totalSize);
       else
         std::memset(m_buffer->mapPtr(0), 0, m_totalSize);
@@ -849,4 +861,14 @@ namespace dxvk {
     return vk::getPlaneCount(formatInfo->aspectMask);
   }
 
+
+  // Implementing this with VK_EXT_external_memory_host was not feasible due to its alignment requirements.
+  void D3D9CommonTexture::CopyBufferToImportedPointer() {
+    if (likely(m_importedPointer == nullptr || m_buffer == nullptr))
+      return;
+
+    // We only ever have one subresource with imported pointers
+    uint32_t unpaddedSize = GetSubresourceSize(0u);
+    memcpy(m_importedPointer, m_buffer->mapPtr(0u), unpaddedSize);
+  }
 }
