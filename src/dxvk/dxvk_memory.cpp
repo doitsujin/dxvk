@@ -991,10 +991,11 @@ namespace dxvk {
   Rc<DxvkResourceAllocation> DxvkMemoryAllocator::createBufferResource(
     const VkBufferCreateInfo&         createInfo,
     const DxvkAllocationInfo&         allocationInfo,
-          DxvkLocalAllocationCache*   allocationCache) {
+          DxvkLocalAllocationCache*   allocationCache,
+    const void*                       next) {
     Rc<DxvkResourceAllocation> allocation;
 
-    if (likely(!createInfo.flags)) {
+    if (likely(!createInfo.flags && !next)) {
       VkMemoryRequirements memoryRequirements = { };
       memoryRequirements.size = createInfo.size;
       memoryRequirements.alignment = GlobalBufferAlignment;
@@ -1108,6 +1109,19 @@ namespace dxvk {
           allocation->m_flags.clr(DxvkAllocationFlag::CanMove);
       }
 
+      // Shared buffers need their own exportable memory object
+      if (unlikely(next)) {
+        VkMemoryDedicatedAllocateInfo dedicatedInfo = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, next };
+        dedicatedInfo.buffer = buffer;
+
+        if (!(allocation = allocateDedicatedMemory(requirements.memoryRequirements, allocationInfo, &dedicatedInfo))) {
+          vk->vkDestroyBuffer(vk->device(), buffer, nullptr);
+          return nullptr;
+        }
+
+        allocation->m_flags.clr(DxvkAllocationFlag::CanMove);
+      }
+
       // If we have an existing global allocation from earlier, make sure it is suitable
       if (!allocation || !(requirements.memoryRequirements.memoryTypeBits & (1u << allocation->m_type->index))
        || (allocation->m_size < requirements.memoryRequirements.size)
@@ -1160,6 +1174,9 @@ namespace dxvk {
     // Query device address after binding memory, or the address would be invalid
     if (createInfo.usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)
       allocation->m_bufferAddress = getBufferDeviceAddress(buffer);
+
+    if (unlikely(next) && allocationInfo.handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_FLAG_BITS_MAX_ENUM)
+      allocation->initKmtHandles(allocationInfo.handleType);
 
     return allocation;
   }

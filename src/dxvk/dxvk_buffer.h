@@ -38,6 +38,9 @@ namespace dxvk {
 
     /// Debug name.
     const char* debugName = nullptr;
+
+    /// Shared handle info. Only export is supported for buffers.
+    DxvkSharedHandleInfo sharing = { };
   };
 
 
@@ -286,6 +289,18 @@ namespace dxvk {
       info.usage = m_info.usage;
       info.size = m_info.size;
       m_sharingMode.fill(info);
+
+      if (unlikely(m_info.sharing.mode == DxvkSharedHandleMode::Export)) {
+        VkExternalMemoryBufferCreateInfo externalInfo = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
+        externalInfo.handleTypes = m_info.sharing.type;
+        externalInfo.pNext = std::exchange(info.pNext, &externalInfo);
+
+        VkExportMemoryAllocateInfo exportInfo = { VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO };
+        exportInfo.handleTypes = m_info.sharing.type;
+
+        allocationInfo.handleType = m_info.sharing.type;
+        return m_allocator->createBufferResource(info, allocationInfo, nullptr, &exportInfo);
+      }
 
       return m_allocator->createBufferResource(info, allocationInfo, cache);
     }
