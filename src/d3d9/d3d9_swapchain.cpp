@@ -513,8 +513,9 @@ namespace dxvk {
 
     D3DDISPLAYMODEEX mode;
     mode.Size = sizeof(mode);
-    if (FAILED(this->GetDisplayModeEx(&mode, nullptr)))
-      return D3DERR_INVALIDCALL;
+    HRESULT hr = this->GetDisplayModeEx(&mode, nullptr);
+    if (unlikely(FAILED(hr)))
+      return hr;
 
     uint32_t scanLineCount = mode.Height + vBlankLineCount;
 
@@ -544,8 +545,7 @@ namespace dxvk {
     D3DDISPLAYMODEEX mode;
     mode.Size = sizeof(mode);
     HRESULT hr = this->GetDisplayModeEx(&mode, nullptr);
-
-    if (FAILED(hr))
+    if (unlikely(FAILED(hr)))
       return hr;
 
     pMode->Width       = mode.Width;
@@ -602,13 +602,13 @@ namespace dxvk {
     if (pRotation != nullptr)
       *pRotation = D3DDISPLAYROTATION_IDENTITY;
 
-    if (pMode != nullptr) {
+    if (likely(pMode != nullptr)) {
       if (unlikely(pMode->Size != sizeof(D3DDISPLAYMODEEX)))
         return D3DERR_INVALIDCALL;
 
       wsi::WsiMode devMode = { };
 
-      if (!wsi::getCurrentDisplayMode(m_adapter->GetMonitor(), &devMode)) {
+      if (unlikely(!wsi::getCurrentDisplayMode(m_adapter->GetMonitor(), &devMode))) {
         Logger::err("D3D9SwapChainEx::GetDisplayModeEx: Failed to enum display settings");
         return D3DERR_INVALIDCALL;
       }
@@ -653,7 +653,7 @@ namespace dxvk {
 
       if (changeFullscreen) {
         hr = this->EnterFullscreenMode(pPresentParams, pFullscreenDisplayMode);
-        if (FAILED(hr))
+        if (unlikely(FAILED(hr)))
           return hr;
       }
 
@@ -661,7 +661,7 @@ namespace dxvk {
 
       if (!changeFullscreen) {
         hr = ChangeDisplayMode(pPresentParams, pFullscreenDisplayMode);
-        if (FAILED(hr))
+        if (unlikely(FAILED(hr)))
           return hr;
 
         wsi::updateFullscreenWindow(m_monitor, m_window, true);
@@ -676,7 +676,7 @@ namespace dxvk {
     UpdatePresentParameters();
 
     hr = CreateBackBuffers(m_presentParams.BackBufferCount, m_presentParams.Flags);
-    if (FAILED(hr))
+    if (unlikely(FAILED(hr)))
       return hr;
 
     return D3D_OK;
@@ -1198,12 +1198,12 @@ namespace dxvk {
 
     HMONITOR monitor = wsi::getWindowMonitor(m_window);
 
-    if (!monitor)
+    if (unlikely(!monitor))
       return;
 
     wsi::WsiMode mode = { };
 
-    if (!wsi::getCurrentDisplayMode(monitor, &mode))
+    if (unlikely(!wsi::getCurrentDisplayMode(monitor, &mode)))
       return;
 
     if (mode.refreshRate.denominator) {
@@ -1216,7 +1216,8 @@ namespace dxvk {
   HRESULT D3D9SwapChainEx::EnterFullscreenMode(
           D3DPRESENT_PARAMETERS* pPresentParams,
     const D3DDISPLAYMODEEX*      pFullscreenDisplayMode) {
-    if (FAILED(ChangeDisplayMode(pPresentParams, pFullscreenDisplayMode))) {
+    HRESULT hr = ChangeDisplayMode(pPresentParams, pFullscreenDisplayMode);
+    if (unlikely(FAILED(hr))) {
       Logger::err("D3D9: EnterFullscreenMode: Failed to change display mode");
       return D3DERR_INVALIDCALL;
     }
@@ -1235,9 +1236,9 @@ namespace dxvk {
 
     wsi::saveWindowState(m_window, &m_windowState, true);
 
-    if (!wsi::enterFullscreenMode(m_monitor, m_window, &m_windowState, true)) {
-        Logger::err("D3D9: EnterFullscreenMode: Failed to enter fullscreen mode");
-        return D3DERR_INVALIDCALL;
+    if (unlikely(!wsi::enterFullscreenMode(m_monitor, m_window, &m_windowState, true))) {
+      Logger::err("D3D9: EnterFullscreenMode: Failed to enter fullscreen mode");
+      return D3DERR_INVALIDCALL;
     }
 
     if (!IsGroupSubordinate())
@@ -1248,17 +1249,17 @@ namespace dxvk {
 
 
   HRESULT D3D9SwapChainEx::LeaveFullscreenMode() {
-    if (!wsi::isWindow(m_window))
+    if (unlikely(!wsi::isWindow(m_window)))
       return D3DERR_INVALIDCALL;
 
-    if (FAILED(RestoreDisplayMode(m_monitor)))
+    if (unlikely(FAILED(RestoreDisplayMode(m_monitor))))
       Logger::warn("D3D9: LeaveFullscreenMode: Failed to restore display mode");
 
     m_monitor = nullptr;
 
     ResetWindowProc(m_window);
 
-    if (!wsi::leaveFullscreenMode(m_window, &m_windowState)) {
+    if (unlikely(!wsi::leaveFullscreenMode(m_window, &m_windowState))) {
       Logger::err("D3D9: LeaveFullscreenMode: Failed to exit fullscreen mode");
       return D3DERR_NOTAVAILABLE;
     }
@@ -1307,7 +1308,7 @@ namespace dxvk {
 
     m_displayRefreshRate = 0.0;
 
-    if (wsi::getCurrentDisplayMode(monitor, &wsiMode)) {
+    if (likely(wsi::getCurrentDisplayMode(monitor, &wsiMode))) {
       m_displayRefreshRate = double(wsiMode.refreshRate.numerator)
                            / double(wsiMode.refreshRate.denominator);
     }
@@ -1318,14 +1319,14 @@ namespace dxvk {
 
 
   HRESULT D3D9SwapChainEx::RestoreDisplayMode(HMONITOR hMonitor) {
-    if (hMonitor == nullptr)
+    if (unlikely(hMonitor == nullptr))
       return D3DERR_INVALIDCALL;
 
     // Head 0 restores every display.
     if (IsGroupSubordinate())
       return D3D_OK;
 
-    if (!wsi::restoreDisplayMode())
+    if (unlikely(!wsi::restoreDisplayMode()))
       return D3DERR_NOTAVAILABLE;
 
     m_displayRefreshRateDirty = true;
