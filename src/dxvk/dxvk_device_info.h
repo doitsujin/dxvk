@@ -400,6 +400,7 @@ namespace dxvk {
     DxvkDeviceQueueMapping                m_queueMapping = { };
 
     bool                                  m_hasMeshShader = false;
+    bool                                  m_hasMeshShaderDerivatives = false;
     bool                                  m_hasFmask = false;
 
     std::vector<const VkExtensionProperties*> m_extensionList;
