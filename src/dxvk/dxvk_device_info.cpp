@@ -361,18 +361,16 @@ namespace dxvk {
         extensions.erase(bIter);
     }
 
-    // HACK: Use mesh shader extension support to determine whether we're
-    // running on older (pre-Turing) Nvidia GPUs.
-    m_hasMeshShader = std::find_if(extensions.begin(), extensions.end(),
-      [] (const VkExtensionProperties& ext) {
-        return !std::strcmp(ext.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME);
-      }) != extensions.end();
+    for (const auto& ext : extensions) {
+      // HACK: Use mesh shader extension support to determine whether we're
+      // running on older (pre-Turing) Nvidia GPUs.
+      if (!std::strcmp(ext.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME))
+        m_hasMeshShader = true;
 
-    // HACK: Use fmask extension to detect pre-RDNA3 hardware.
-    m_hasFmask = std::find_if(extensions.begin(), extensions.end(),
-      [] (const VkExtensionProperties& ext) {
-        return !std::strcmp(ext.extensionName, VK_AMD_SHADER_FRAGMENT_MASK_EXTENSION_NAME);
-      }) != extensions.end();
+      // HACK: Use fmask extension to detect pre-RDNA3 hardware.
+      if (!std::strcmp(ext.extensionName, VK_AMD_SHADER_FRAGMENT_MASK_EXTENSION_NAME))
+        m_hasFmask = true;
+    }
 
     // Use the supported spec version as a way to indicate extension support.
     // We may ignore certain extensions if the spec version is too old.
