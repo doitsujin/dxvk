@@ -985,16 +985,16 @@ namespace dxvk::hud {
           // Cached memory, green
           color = 0xff208020u;
         } else if (!(type.properties.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
-          if (!chunk.mapped) {
-            // Fallback allocation, grey
-            color = 0xff201c18u;
-          } else {
-            // Uncached memory, red
-            color = 0xff202080u;
-          }
+          // Uncached memory, red
+          color = 0xff202080u;
         } else if (chunk.mapped) {
           // Host-visible VRAM, yellow
           color = 0xff208080u;
+        }
+
+        if (!(type.properties.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !chunk.mapped) {
+          // Fallback allocation, grey
+          color = 0xff201c18u;
         }
 
         int32_t chunkWidth = (chunk.pageCount + 15u) / 16u + 2;
