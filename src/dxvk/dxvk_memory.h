@@ -1098,6 +1098,10 @@ namespace dxvk {
     NoDedicated     = 2,
     /// Do not use device memory. Used to evict resources.
     NoDeviceMemory  = 3,
+    /// Avoid placing the resource in chunk memory if and only if
+    /// the resource prefers dedicated allocations. Used to move
+    /// such resources from a chunk to a dedicated allocation.
+    NoSuballocation = 4u,
 
     eFlagEnum
   };

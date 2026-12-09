@@ -1268,7 +1268,8 @@ namespace dxvk {
           isFallback = true;
       }
 
-      if (!allocation && !dedicatedRequirements.requiresDedicatedAllocation) {
+      if (!allocation && !dedicatedRequirements.requiresDedicatedAllocation
+       && (!allocationInfo.mode.test(DxvkAllocationMode::NoSuballocation) || !isFallback)) {
         // Pad alignment as necessary to not overlap tiled and linear memory.
         if (createInfo.tiling == VK_IMAGE_TILING_OPTIMAL) {
           requirements.memoryRequirements.alignment = std::max(
