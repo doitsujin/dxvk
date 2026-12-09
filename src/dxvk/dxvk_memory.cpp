@@ -2448,11 +2448,10 @@ namespace dxvk {
 
 
   void DxvkMemoryAllocator::requestMakeResident(
-          DxvkPagedResource*          resource) {
+          DxvkPagedResource*          resource,
+          DxvkAllocationModes         mode) {
     std::lock_guard lock(m_resourceMutex);
-
-    m_relocations.addResource(resource, nullptr,
-      DxvkAllocationMode::NoFallback, true);
+    m_relocations.addResource(resource, nullptr, mode, true);
   }
 
 
