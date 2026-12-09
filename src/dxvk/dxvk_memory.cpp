@@ -869,6 +869,9 @@ namespace dxvk {
     const DxvkAllocationInfo&               allocationInfo) {
     std::lock_guard<dxvk::mutex> lock(m_mutex);
 
+    Rc<DxvkResourceAllocation> allocation;
+    bool isFallback = false;
+
     // If we're allocating device-local memory, only consider memory types from
     // the first reported heap. This way, we avoid falling back to HVV on systems
     // without resizeable BAR by accident.
@@ -894,8 +897,10 @@ namespace dxvk {
       // very large. We will decide what to do if this fails.
       int64_t address = selectedPool.alloc(size, requirements.alignment);
 
-      if (likely(address >= 0))
-        return createAllocation(type, selectedPool, address, size, allocationInfo);
+      if (likely(address >= 0)) {
+        allocation = createAllocation(type, selectedPool, address, size, allocationInfo);
+        break;
+      }
 
       // If we're not allowed to allocate additional device memory, move on.
       // Also do not try to revive any chunks marked for defragmentation since
@@ -908,8 +913,10 @@ namespace dxvk {
       if (selectedPool.pageAllocator.reviveChunks()) {
         address = selectedPool.alloc(size, requirements.alignment);
 
-        if (address >= 0)
-          return createAllocation(type, selectedPool, address, size, allocationInfo);
+        if (address >= 0) {
+          allocation = createAllocation(type, selectedPool, address, size, allocationInfo);
+          break;
+        }
       }
 
       // If the allocation is very large, use a dedicated allocation instead
@@ -942,27 +949,39 @@ namespace dxvk {
       if (size * minResourcesPerChunk > maxChunkSize) {
         DxvkDeviceMemory memory = allocateDeviceMemory(type, requirements.size, nullptr);
 
-        if (!memory.memory)
-          continue;
+        if (memory.memory) {
+          mapDeviceMemory(memory, allocationInfo.properties);
+          allocation = createAllocation(type, memory, allocationInfo);
+          break;
+        }
+      } else {
+        // Try to allocate a new chunk that is large enough to hold
+        // multiple resources of the type we're tying to allocate.
+        VkDeviceSize desiredSize = selectedPool.nextChunkSize;
 
-        mapDeviceMemory(memory, allocationInfo.properties);
-        return createAllocation(type, memory, allocationInfo);
+        while (desiredSize < size * minResourcesPerChunk)
+          desiredSize *= 2u;
+
+        if (allocateChunkInPool(type, selectedPool, allocationInfo.properties, size, desiredSize)) {
+          address = selectedPool.alloc(size, requirements.alignment);
+          allocation = createAllocation(type, selectedPool, address, size, allocationInfo);
+          break;
+        }
       }
 
-      // Try to allocate a new chunk that is large enough to hold
-      // multiple resources of the type we're tying to allocate.
-      VkDeviceSize desiredSize = selectedPool.nextChunkSize;
+      /* Only probe another memory type as a fallback. This is e.g. relevant
+       * on Intel where we have two deice-local memory types for different
+       * kinds of resources and one is compressed. */
+      if (allocationInfo.mode.test(DxvkAllocationMode::NoFallback))
+        break;
 
-      while (desiredSize < size * minResourcesPerChunk)
-        desiredSize *= 2u;
-
-      if (allocateChunkInPool(type, selectedPool, allocationInfo.properties, size, desiredSize)) {
-        address = selectedPool.alloc(size, requirements.alignment);
-        return createAllocation(type, selectedPool, address, size, allocationInfo);
-      }
+      isFallback = true;
     }
 
-    return nullptr;
+    if (allocation && isFallback)
+      allocation->m_flags.set(DxvkAllocationFlag::Fallback);
+
+    return allocation;
   }
 
 
@@ -972,19 +991,29 @@ namespace dxvk {
     const void*                             next) {
     std::lock_guard<dxvk::mutex> lock(m_mutex);
 
-    DxvkDeviceMemory memory = { };
+    Rc<DxvkResourceAllocation> allocation;
+    bool isFallback = false;
 
     for (auto typeIndex : bit::BitMask(requirements.memoryTypeBits & getMemoryTypeMask(allocationInfo.properties))) {
       auto& type = m_memTypes[typeIndex];
-      memory = allocateDeviceMemory(type, requirements.size, next);
+      DxvkDeviceMemory memory = allocateDeviceMemory(type, requirements.size, next);
 
       if (likely(memory.memory != VK_NULL_HANDLE)) {
         mapDeviceMemory(memory, allocationInfo.properties);
-        return createAllocation(type, memory, allocationInfo);
+        allocation = createAllocation(type, memory, allocationInfo);
+        break;
       }
+
+      if (allocationInfo.mode.test(DxvkAllocationMode::NoFallback))
+        break;
+
+      isFallback = true;
     }
 
-    return nullptr;
+    if (allocation && isFallback)
+      allocation->m_flags.set(DxvkAllocationFlag::Fallback);
+
+    return allocation;
   }
 
 
@@ -1038,14 +1067,16 @@ namespace dxvk {
             return allocation;
 
           if (!allocation && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-          && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)) {
+           && !allocationInfo.mode.test(DxvkAllocationMode::NoFallback)) {
             DxvkAllocationInfo fallbackInfo = allocationInfo;
             fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
             allocation = allocateMemory(memoryRequirements, fallbackInfo);
 
-            if (likely(allocation && allocation->m_buffer))
+            if (likely(allocation && allocation->m_buffer)) {
+              allocation->m_flags.set(DxvkAllocationFlag::Fallback);
               return allocation;
+            }
           }
 
           // If we can't get an allocation for a global buffer, there's no
@@ -1097,7 +1128,7 @@ namespace dxvk {
         requirements.memoryRequirements.memoryTypeBits &= ~getMemoryTypeMask(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
       // When allocating memory for a descriptor heap, use a dedicated allocation. We
-      // ca expect these to be long-lived and mapped, and potentially use a dedicated
+      // can expect these to be long-lived and mapped, and potentially use a dedicated
       // memory type that may have unexpected size restrictions. Also make sure not
       // to ever relocate these buffers since they require a stable GPU address.
       if (createInfo.usage & (DescriptorBufferUsage | DescriptorHeapUsage)) {
@@ -1120,6 +1151,7 @@ namespace dxvk {
         fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
         allocation = allocateMemory(requirements.memoryRequirements, fallbackInfo);
+        allocation->m_flags.set(DxvkAllocationFlag::Fallback);
       }
 
       if (!allocation && allocationInfo.mode.isClear()) {
@@ -1184,6 +1216,8 @@ namespace dxvk {
         "\n  samples: ", createInfo.samples));
     }
 
+    bool isFallback = false;
+
     // Check memory requirements, including whether or not we need a dedicated allocation
     VkMemoryDedicatedRequirements dedicatedRequirements = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
 
@@ -1194,7 +1228,7 @@ namespace dxvk {
     vk->vkGetImageMemoryRequirements2(vk->device(), &requirementInfo, &requirements);
 
     // For shared resources, we always require a dedicated allocation
-    if (next) {
+    if (nextChainIsSharedResource(next)) {
       dedicatedRequirements.requiresDedicatedAllocation = VK_TRUE;
       dedicatedRequirements.prefersDedicatedAllocation = VK_TRUE;
     }
@@ -1229,6 +1263,9 @@ namespace dxvk {
           allocation = allocateDedicatedMemory(requirements.memoryRequirements,
             fallbackInfo, &dedicatedInfo);
         }
+
+        if (!allocation)
+          isFallback = true;
       }
 
       if (!allocation && !dedicatedRequirements.requiresDedicatedAllocation) {
@@ -1248,6 +1285,7 @@ namespace dxvk {
           fallbackInfo.properties &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
           allocation = allocateMemory(requirements.memoryRequirements, fallbackInfo);
+          isFallback = true;
         }
       }
     } else {
@@ -1295,6 +1333,9 @@ namespace dxvk {
     // Set up allocation object and bind memory
     allocation->m_flags.set(DxvkAllocationFlag::OwnsImage);
     allocation->m_image = image;
+
+    if (isFallback)
+      allocation->m_flags.set(DxvkAllocationFlag::Fallback);
 
     if (allocation->m_memory) {
       vr = vk->vkBindImageMemory(vk->device(), image, allocation->m_memory,

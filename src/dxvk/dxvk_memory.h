@@ -572,6 +572,9 @@ namespace dxvk {
     /// Memory must be cleared to zero when the allocation
     /// is freed. Only used to work around app bugs.
     ClearOnFree = 6,
+    /// Memory was allocated on a fallback memory type, or
+    /// a dedicated allocation was moved into a regular chunk
+    Fallback    = 7,
   };
 
   using DxvkAllocationFlags = Flags<DxvkAllocationFlag>;
