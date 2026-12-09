@@ -1408,7 +1408,9 @@ namespace dxvk {
     freeEmptyChunksForType(type, size, high_resolution_clock::now());
 
     // If we're exceeding vram budget on a dedicated GPU, fall back to system memory.
-    if (!next && type.heap->enforceBudget && (getMemoryStats(type.heap->index).memoryAllocated + size > type.heap->memoryBudget))
+    bool resourceIsShared = nextChainIsSharedResource(next);
+
+    if (!resourceIsShared && type.heap->enforceBudget && (getMemoryStats(type.heap->index).memoryAllocated + size > type.heap->memoryBudget))
       return DxvkDeviceMemory();
 
     VkMemoryAllocateInfo memoryInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, next };
@@ -2946,6 +2948,23 @@ namespace dxvk {
     } else {
       return option == Tristate::True;
     }
+  }
+
+
+  bool DxvkMemoryAllocator::nextChainIsSharedResource(const void* next) {
+    VkBaseInStructure structure = {};
+    structure.pNext = reinterpret_cast<const VkBaseInStructure*>(next);
+
+    while (structure.pNext) {
+      std::memcpy(&structure, structure.pNext, sizeof(structure));
+
+      if (structure.sType != VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO
+       && structure.sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO
+       && structure.sType != VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT)
+        return true;
+    }
+
+    return false;
   }
 
 }
