@@ -16,8 +16,8 @@ namespace dxvk {
   }
 
 
-  void DxvkPagedResource::makeResourceResident() {
-    m_allocator->requestMakeResident(this);
+  void DxvkPagedResource::makeResourceResident(DxvkAllocationModes mode) {
+    m_allocator->requestMakeResident(this, mode);
   }
 
 

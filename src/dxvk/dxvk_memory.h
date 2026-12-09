@@ -1448,9 +1448,11 @@ namespace dxvk {
      *
      * Attempts to move an evicted resource back to VRAM.
      * \param [in] resource Resource to relocate
+     * \param [in] mode Allocation modes. Should include \c NoFallback.
      */
     void requestMakeResident(
-            DxvkPagedResource*          resource);
+            DxvkPagedResource*          resource,
+            DxvkAllocationModes         mode);
 
     /**
      * \brief Locks an allocation in place
