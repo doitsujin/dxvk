@@ -481,7 +481,7 @@ namespace dxvk {
      * \returns Vulkan memory flags
      */
     VkMemoryPropertyFlags memFlags() const {
-      return m_properties;
+      return m_memoryFlags;
     }
     
     /**
@@ -845,7 +845,7 @@ namespace dxvk {
   private:
 
     Rc<vk::DeviceFn>            m_vkd;
-    VkMemoryPropertyFlags       m_properties  = 0u;
+    VkMemoryPropertyFlags       m_memoryFlags = 0u;
     VkShaderStageFlags          m_shaderStages = 0u;
 
     DxvkImageCreateInfo         m_info        = { };
