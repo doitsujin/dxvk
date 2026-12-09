@@ -1646,6 +1646,8 @@ namespace dxvk {
 
     bool enableDefrag() const;
 
+    static bool nextChainIsSharedResource(const void* next);
+
   };
   
 
