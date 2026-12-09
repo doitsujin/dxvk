@@ -124,7 +124,7 @@ namespace dxvk {
           VkMemoryPropertyFlags memFlags)
   : DxvkPagedResource(allocator),
     m_vkd           (device->vkd()),
-    m_properties    (memFlags),
+    m_memoryFlags   (memFlags),
     m_shaderStages  (util::shaderStages(createInfo.stages)),
     m_info          (createInfo) {
     m_allocator->registerResource(this);
@@ -172,7 +172,7 @@ namespace dxvk {
           VkMemoryPropertyFlags memFlags)
   : DxvkPagedResource(allocator),
     m_vkd           (device->vkd()),
-    m_properties    (memFlags),
+    m_memoryFlags   (memFlags),
     m_shaderStages  (util::shaderStages(createInfo.stages)),
     m_info          (createInfo),
     m_stableAddress (true),
@@ -335,7 +335,7 @@ namespace dxvk {
 
     DxvkAllocationInfo allocationInfo = { };
     allocationInfo.resourceCookie = cookie();
-    allocationInfo.properties = m_properties;
+    allocationInfo.properties = m_memoryFlags;
     allocationInfo.mode = mode;
 
     if (m_shared)
@@ -416,12 +416,16 @@ namespace dxvk {
     if (invalidateViews)
       m_version += 1u;
 
-    if (!(m_properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
-      auto common = m_properties & m_storage->getMemoryProperties();
+    if (!(m_memoryFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !m_shared) {
+      DxvkResourceResidency residency = DxvkResourceResidency::Resident;
 
-      updateResidencyStatus((common & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-        ? DxvkResourceResidency::Resident
-        : DxvkResourceResidency::Evicted);
+      if (m_storage->flags().test(DxvkAllocationFlag::Fallback)) {
+        residency = (m_storage->getMemoryProperties() & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+          ? DxvkResourceResidency::ResidentSuboptimal
+          : DxvkResourceResidency::Evicted;
+      }
+
+      updateResidencyStatus(residency);
     }
 
     return old;
