@@ -100,23 +100,35 @@ namespace dxvk {
   }
 
 
-  DxvkAdapterMemoryInfo DxvkAdapter::getMemoryHeapInfo() const {
+  DxvkAdapterMemoryInfo DxvkAdapter::getMemoryHeapInfo() {
     bool hasMemoryBudget = m_capabilities.getFeatures().extMemoryBudget;
 
-    auto vk = m_instance->vki();
-
+    const auto& memProps = m_capabilities.getMemoryInfo().core.memoryProperties;
     VkPhysicalDeviceMemoryBudgetPropertiesEXT memBudget = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
-    VkPhysicalDeviceMemoryProperties2 memProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 };
-    memProps.pNext = hasMemoryBudget ? &memBudget : nullptr;
 
-    vk->vkGetPhysicalDeviceMemoryProperties2(m_handle, &memProps);
+    if (hasMemoryBudget) {
+      std::lock_guard<dxvk::mutex> lock(m_memBudgetLock);
+      auto now = high_resolution_clock::now();
+
+      if (!m_memBudget || now - m_memBudgetTime >= std::chrono::milliseconds(10)) {
+        VkPhysicalDeviceMemoryProperties2 memProps2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 };
+        memProps2.pNext = &memBudget;
+
+        m_instance->vki()->vkGetPhysicalDeviceMemoryProperties2(m_handle, &memProps2);
+
+        m_memBudget = memBudget;
+        m_memBudgetTime = now;
+      } else {
+        memBudget = *m_memBudget;
+      }
+    }
     
     DxvkAdapterMemoryInfo info = { };
-    info.heapCount = memProps.memoryProperties.memoryHeapCount;
+    info.heapCount = memProps.memoryHeapCount;
 
     for (uint32_t i = 0; i < info.heapCount; i++) {
-      info.heaps[i].heapFlags = memProps.memoryProperties.memoryHeaps[i].flags;
-      info.heaps[i].heapSize = memProps.memoryProperties.memoryHeaps[i].size;
+      info.heaps[i].heapFlags = memProps.memoryHeaps[i].flags;
+      info.heaps[i].heapSize = memProps.memoryHeaps[i].size;
 
       if (hasMemoryBudget) {
         // Handle DXVK's memory allocations separately so that
@@ -127,7 +139,7 @@ namespace dxvk {
         info.heaps[i].memoryBudget    = memBudget.heapBudget[i];
         info.heaps[i].memoryAllocated = std::max(memBudget.heapUsage[i], allocated) - allocated + used;
       } else {
-        info.heaps[i].memoryBudget    = memProps.memoryProperties.memoryHeaps[i].size;
+        info.heaps[i].memoryBudget    = memProps.memoryHeaps[i].size;
         info.heaps[i].memoryAllocated = m_memoryStats[i].used.load();
       }
     }
