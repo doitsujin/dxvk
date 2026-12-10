@@ -774,7 +774,7 @@ namespace dxvk {
     DxvkResourceAllocation*     m_prevInChunk = nullptr;
     DxvkResourceAllocation*     m_nextInChunk = nullptr;
 
-    void initKmtHandles(VkExternalMemoryHandleTypeFlagBits handleType);
+    void initKmtHandles(VkExternalMemoryHandleTypeFlagBits handleType, HANDLE importHandle = nullptr);
 
     void destroyBufferViews();
 

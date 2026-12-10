@@ -306,6 +306,13 @@ namespace dxvk {
       void *SecurityQualityOfService;
   } OBJECT_ATTRIBUTES;
 
+  typedef struct _D3DKMT_OPENNTHANDLEFROMNAME
+  {
+      DWORD dwDesiredAccess;
+      OBJECT_ATTRIBUTES *pObjAttrib;
+      HANDLE hNtHandle;
+  } D3DKMT_OPENNTHANDLEFROMNAME;
+
   #define OBJ_CASE_INSENSITIVE 0x00000040
 
   /* undocumented D3D runtime data descriptors */
@@ -449,5 +456,6 @@ namespace dxvk {
   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTQueryResourceInfo(D3DKMT_QUERYRESOURCEINFO *desc);
   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTQueryResourceInfoFromNtHandle(D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE *desc);
   NTSTATUS WINAPI D3DKMTReleaseKeyedMutex(D3DKMT_RELEASEKEYEDMUTEX *desc);
+  NTSTATUS WINAPI D3DKMTOpenNtHandleFromName(D3DKMT_OPENNTHANDLEFROMNAME *desc);
   EXTERN_C WINBASEAPI NTSTATUS WINAPI D3DKMTShareObjects(UINT count, const D3DKMT_HANDLE *handles, OBJECT_ATTRIBUTES *attr, UINT access, HANDLE *handle);
 }

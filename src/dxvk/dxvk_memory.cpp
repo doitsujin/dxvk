@@ -348,7 +348,7 @@ namespace dxvk {
   }
 
 
-  void DxvkResourceAllocation::initKmtHandles(VkExternalMemoryHandleTypeFlagBits handleType) {
+  void DxvkResourceAllocation::initKmtHandles(VkExternalMemoryHandleTypeFlagBits handleType, HANDLE importHandle) {
 #ifdef _WIN32
     auto device = m_allocator->device();
     auto vk = device->vkd();
@@ -360,7 +360,13 @@ namespace dxvk {
     D3DDDI_OPENALLOCATIONINFO2 alloc = { };
     HANDLE sharedHandle = INVALID_HANDLE_VALUE;
 
-    if (vk->vkGetMemoryWin32HandleKHR(vk->device(), &handleInfo, &sharedHandle) != VK_SUCCESS) {
+    /* Memory imported from an NT handle has nothing to export: use the imported handle */
+    bool ntImport = importHandle && !(handleType & (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT
+                                                  | VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT));
+
+    if (ntImport && !DuplicateHandle(GetCurrentProcess(), importHandle, GetCurrentProcess(), &sharedHandle, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+      Logger::warn("DxvkMemoryAllocator::createImageResource: Failed to duplicate imported handle");
+    } else if (!ntImport && vk->vkGetMemoryWin32HandleKHR(vk->device(), &handleInfo, &sharedHandle) != VK_SUCCESS) {
       Logger::warn("DxvkMemoryAllocator::createImageResource: Failed to get shared handle for memory");
     } else if (handleInfo.handleType & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT) {
       D3DKMT_OPENRESOURCE open = { };
@@ -1311,8 +1317,16 @@ namespace dxvk {
       }
     }
 
-    if (allocationInfo.handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_FLAG_BITS_MAX_ENUM)
-      allocation->initKmtHandles(allocationInfo.handleType);
+    if (allocationInfo.handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_FLAG_BITS_MAX_ENUM) {
+      HANDLE importHandle = nullptr;
+
+      for (auto s = reinterpret_cast<const VkBaseInStructure*>(next); s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR)
+          importHandle = reinterpret_cast<const VkImportMemoryWin32HandleInfoKHR*>(s)->handle;
+      }
+
+      allocation->initKmtHandles(allocationInfo.handleType, importHandle);
+    }
 
     return allocation;
   }
