@@ -105,14 +105,14 @@ namespace dxvk {
             REFIID  riid,
             void** ppvObject);
 
-    bool IsSupportedSurfaceFormat(D3DFORMAT Format);
-
     HRESULT CopyRects(
           IDirect3DSurface9*  pSourceSurface,
     const RECT*               pSourceRectsArray,
           UINT                cRects,
           IDirect3DSurface9*  pDestinationSurface,
     const POINT*              pDestPointsArray);
+
+    bool IsSupportedSurfaceFormat(D3DFORMAT Format);
 
   private:
 
