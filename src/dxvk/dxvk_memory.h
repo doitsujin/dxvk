@@ -1306,12 +1306,15 @@ namespace dxvk {
      * \param [in] createInfo Buffer create info
      * \param [in] allocationInfo Allocation properties
      * \param [in] allocationCache Optional allocation cache
+     * \param [in] next Extra memory allocation info, e.g. for
+     *    exporting memory. Forces a dedicated allocation.
      * \returns Buffer resource
      */
     Rc<DxvkResourceAllocation> createBufferResource(
       const VkBufferCreateInfo&         createInfo,
       const DxvkAllocationInfo&         allocationInfo,
-            DxvkLocalAllocationCache*   allocationCache);
+            DxvkLocalAllocationCache*   allocationCache,
+      const void*                       next = nullptr);
 
     /**
      * \brief Creates image resource
