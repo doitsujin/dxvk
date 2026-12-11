@@ -234,6 +234,19 @@ namespace dxvk {
 
 
   HRESULT D3D11Buffer::NormalizeBufferProperties(D3D11_BUFFER_DESC* pDesc) {
+    // Reject unknown or non-buffer bind flags
+    constexpr UINT validBindFlags =
+      D3D11_BIND_VERTEX_BUFFER   |
+      D3D11_BIND_INDEX_BUFFER    |
+      D3D11_BIND_CONSTANT_BUFFER |
+      D3D11_BIND_SHADER_RESOURCE |
+      D3D11_BIND_STREAM_OUTPUT   |
+      D3D11_BIND_RENDER_TARGET   |
+      D3D11_BIND_UNORDERED_ACCESS;
+
+    if (pDesc->BindFlags & ~validBindFlags)
+      return E_INVALIDARG;
+
     // Zero-sized buffers are illegal
     if (!pDesc->ByteWidth && !(pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILE_POOL))
       return E_INVALIDARG;
