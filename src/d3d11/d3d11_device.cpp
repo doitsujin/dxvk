@@ -1635,9 +1635,41 @@ namespace dxvk {
           REFIID      returnedInterface, 
           void**      ppResource) {
     InitReturnPtr(ppResource);
-    
-    Logger::err("D3D11Device::OpenSharedResourceByName: Not implemented");
-    return E_NOTIMPL;
+
+    if (!lpName)
+      return E_INVALIDARG;
+
+    /* same name CreateSharedHandle gives the object */
+    WCHAR buffer[MAX_PATH];
+    DWORD session, len, nameLen = wcslen(lpName);
+    ProcessIdToSessionId(GetCurrentProcessId(), &session);
+    len = swprintf(buffer, ARRAYSIZE(buffer), L"\\Sessions\\%u\\BaseNamedObjects\\", session);
+    if (len + nameLen >= ARRAYSIZE(buffer))
+      return E_INVALIDARG;
+    memcpy(buffer + len, lpName, (nameLen + 1) * sizeof(WCHAR));
+
+    UNICODE_STRING nameStr;
+    nameStr.Length = (len + nameLen) * sizeof(WCHAR);
+    nameStr.MaximumLength = nameStr.Length + sizeof(WCHAR);
+    nameStr.Buffer = buffer;
+
+    OBJECT_ATTRIBUTES attr = { };
+    attr.Length = sizeof(attr);
+    attr.ObjectName = &nameStr;
+    attr.Attributes = OBJ_CASE_INSENSITIVE;
+
+    D3DKMT_OPENNTHANDLEFROMNAME open = { };
+    open.dwDesiredAccess = dwDesiredAccess;
+    open.pObjAttrib = &attr;
+
+    if (D3DKMTOpenNtHandleFromName(&open) || !open.hNtHandle) {
+      Logger::warn(str::format("D3D11Device::OpenSharedResourceByName: Failed to open ", str::fromws(lpName)));
+      return E_INVALIDARG;
+    }
+
+    HRESULT hr = OpenSharedResource1(open.hNtHandle, returnedInterface, ppResource);
+    CloseHandle(open.hNtHandle);
+    return hr;
   }
 
 
