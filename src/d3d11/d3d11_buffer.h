@@ -124,6 +124,10 @@ namespace dxvk {
       return m_buffer;
     }
 
+    Rc<DxvkKeyedMutex> GetKeyedMutex() const {
+      return m_keyedMutex;
+    }
+
     Rc<DxvkSparsePageAllocator> GetSparseAllocator() const {
       return m_sparseAllocator;
     }
@@ -229,6 +233,7 @@ namespace dxvk {
     uint64_t                      m_cookie = 0u;
 
     Rc<DxvkBuffer>                m_soCounter;
+    Rc<DxvkKeyedMutex>            m_keyedMutex;
     Rc<DxvkSparsePageAllocator>   m_sparseAllocator;
     uint64_t                      m_seq = 0ull;
 
@@ -247,6 +252,8 @@ namespace dxvk {
     VkMemoryPropertyFlags GetMemoryFlags() const;
 
     Rc<DxvkBuffer> CreateSoCounterBuffer();
+
+    void ExportBufferInfo();
 
     static D3D11_COMMON_BUFFER_MAP_MODE DetermineMapMode(
             VkMemoryPropertyFlags MemFlags);

@@ -9,6 +9,32 @@
 
 namespace dxvk {
 
+  /* Shared resources can be textures or buffers */
+  static Rc<DxvkKeyedMutex> GetSharedKeyedMutex(ID3D11Resource* pResource) {
+    if (auto texture = GetCommonTexture(pResource))
+      return texture->GetImage()->getKeyedMutex();
+    if (auto buffer = GetCommonBuffer(pResource))
+      return buffer->GetKeyedMutex();
+    return nullptr;
+  }
+
+  static Rc<DxvkResourceAllocation> GetSharedStorage(ID3D11Resource* pResource) {
+    if (auto texture = GetCommonTexture(pResource))
+      return texture->GetImage()->storage();
+    if (auto buffer = GetCommonBuffer(pResource))
+      return buffer->GetBuffer()->storage();
+    return nullptr;
+  }
+
+  static UINT GetSharedMiscFlags(ID3D11Resource* pResource) {
+    if (auto texture = GetCommonTexture(pResource))
+      return texture->Desc()->MiscFlags;
+    if (auto buffer = GetCommonBuffer(pResource))
+      return buffer->Desc()->MiscFlags;
+    return 0;
+  }
+
+
   D3D11DXGIKeyedMutex::D3D11DXGIKeyedMutex(
           ID3D11Resource* pResource,
           D3D11Device*    pDevice)
@@ -84,13 +110,13 @@ namespace dxvk {
     D3D11CommonTexture* texture = GetCommonTexture(m_resource);
     Rc<DxvkDevice> dxvkDevice = m_device->GetDXVKDevice();
 
-    auto keyedMutex = texture->GetImage()->getKeyedMutex();
+    auto keyedMutex = GetSharedKeyedMutex(m_resource);
     if (keyedMutex)
       return keyedMutex->AcquireSync(Key, dwMilliseconds);
 
     /* try legacy Proton shared resource implementation */
 
-    if (!m_device->GetDXVKDevice()->features().khrWin32KeyedMutex
+    if (!texture || !m_device->GetDXVKDevice()->features().khrWin32KeyedMutex
         || m_device->GetDXVKDevice()->vkd()->wine_vkAcquireKeyedMutex == nullptr) {
       if (!m_warned) {
         m_warned = true;
@@ -123,16 +149,19 @@ namespace dxvk {
         Logger::warn("D3D11DXGIKeyedMutex::ReleaseSync: Called without context locking enabled.");
 
       D3D10DeviceLock lock = context->LockContext();
-      context->WaitForResource(*texture->GetImage(), DxvkCsThread::SynchronizeAll, D3D11_MAP_READ_WRITE, 0);
+      if (texture)
+        context->WaitForResource(*texture->GetImage(), DxvkCsThread::SynchronizeAll, D3D11_MAP_READ_WRITE, 0);
+      else if (auto buffer = GetCommonBuffer(m_resource))
+        context->WaitForResource(*buffer->GetBuffer(), DxvkCsThread::SynchronizeAll, D3D11_MAP_READ_WRITE, 0);
     }
 
-    auto keyedMutex = texture->GetImage()->getKeyedMutex();
+    auto keyedMutex = GetSharedKeyedMutex(m_resource);
     if (keyedMutex)
       return keyedMutex->ReleaseSync(Key);
 
     /* try legacy Proton shared resource implementation */
 
-    if (!m_device->GetDXVKDevice()->features().khrWin32KeyedMutex
+    if (!texture || !m_device->GetDXVKDevice()->features().khrWin32KeyedMutex
         || m_device->GetDXVKDevice()->vkd()->wine_vkReleaseKeyedMutex == nullptr) {
       return S_OK;
     }
@@ -223,22 +252,28 @@ namespace dxvk {
   HRESULT STDMETHODCALLTYPE D3D11DXGIResource::GetSharedHandle(
           HANDLE*                 pSharedHandle) {
     auto texture = GetCommonTexture(m_resource);
-    if (texture == nullptr || pSharedHandle == nullptr ||
-        (texture->Desc()->MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
+    auto storage = GetSharedStorage(m_resource);
+    UINT miscFlags = GetSharedMiscFlags(m_resource);
+
+    if (storage == nullptr || pSharedHandle == nullptr ||
+        (miscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
       return E_INVALIDARG;
 
-    if (!(texture->Desc()->MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))) {
+    if (!(miscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))) {
       *pSharedHandle = NULL;
       return S_OK;
     }
 
-    D3DKMT_HANDLE global = texture->GetImage()->storage()->kmtGlobal();
+    D3DKMT_HANDLE global = storage->kmtGlobal();
     if (global) {
       *pSharedHandle = reinterpret_cast<HANDLE>(global);
       return S_OK;
     }
 
     /* try legacy Proton shared resource implementation */
+
+    if (!texture)
+      return E_INVALIDARG;
 
     HANDLE kmtHandle = texture->GetImage()->sharedHandle();
 
@@ -378,8 +413,7 @@ namespace dxvk {
 
   HRESULT D3D11DXGIResource::GetKeyedMutex(
           void **ppvObject) {
-    auto texture = GetCommonTexture(m_resource);
-    if (texture == nullptr || !(texture->Desc()->MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
+    if (!(GetSharedMiscFlags(m_resource) & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
       return E_NOINTERFACE;
     *ppvObject = ref(&m_keyedMutex);
     return S_OK;
