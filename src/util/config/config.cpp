@@ -609,6 +609,12 @@ namespace dxvk {
      * render "behind" the initial loading screen */
       { "d3d9.ignoreDefaultBufferLockRange", "True" },
     }} },
+    /* Halo 2 Vista (Project Cartographer)        *
+     * Passes incorrect values when locking a     *
+     * shared index buffer                        */
+    { R"(\\halo2\.exe$)", {{
+      { "d3d9.ignoreDefaultBufferLockRange", "True" },
+    }} },
     /* Counter Strike: Global Offensive
        Needs NVAPI to avoid a forced AO + Smoke
        exploit so we must force AMD vendor ID.
