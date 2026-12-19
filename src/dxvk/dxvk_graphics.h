@@ -406,7 +406,7 @@ namespace dxvk {
       result.type = DxvkGraphicsPipelineType::FastPipeline;
       result.attachments = attachments;
 
-      if (likely(fastHandle))
+      if (likely(result.handle))
         return result;
 
       result.handle = baseHandle.load();
