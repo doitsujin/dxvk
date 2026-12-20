@@ -989,23 +989,26 @@ namespace dxvk {
                               || m_validTextures.find(pTexture) != m_validTextures.end();
     D3D8Texture2D* tex = isValidTexture ? static_cast<D3D8Texture2D*>(pTexture) : nullptr;
 
-    // Splinter Cell: Force perspective divide when a shadow map is bound to slot 0
-    if (unlikely(m_d3d8Options.shadowPerspectiveDivide && Stage == 0)) {
+    // Splinter Cell: Force perspective divide when a shadow map is bound. The game
+    // is know to bind shadow maps on stages 0 and also on 2 occasionally, for light cones.
+    if (unlikely(m_d3d8Options.shadowPerspectiveDivide)) {
       if (tex) {
         D3DSURFACE_DESC surf;
         tex->GetLevelDesc(0, &surf);
         if (IsDepthStencilFormat(surf.Format)) {
-          // If we bound a depth texture to stage 0 then we need to set the projected flag for stage 0 and 1
-          // Stage 1 is a non-depth light cookie texture but still requires perspective divide to work
+          // If we've bound a depth texture, then we need to set the projected flag for stage 0 and 1.
+          // Stage 0 and 1 can be non-depth light cookie textures, but still require perspective divide.
           GetD3D9()->SetTextureStageState(0, d3d9::D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_PROJECTED);
           GetD3D9()->SetTextureStageState(1, d3d9::D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_PROJECTED);
           m_shadowPerspectiveDivide = true;
-        } else if (m_shadowPerspectiveDivide) {
-          // Non-depth texture bound. Game will reset the transform flags to 0 on its own
+        } else {
+          // Allow transform flag changes on the first two stages when a non-depth texture is bound
+          // (on any stage). The game will reset the transform flags to D3DTTFF_DISABLE on its own.
           m_shadowPerspectiveDivide = false;
         }
-      } else if (m_shadowPerspectiveDivide) {
-        // Texture unbound. Game will reset the transform flags to 0 on its own
+      } else {
+        // Allow transform flag changes on the first two stages when a texture is unbound
+        // (on any stage). The game will reset the transform flags to D3DTTFF_DISABLE on its own.
         m_shadowPerspectiveDivide = false;
       }
     }
@@ -1042,12 +1045,10 @@ namespace dxvk {
           DWORD                    Value) {
     d3d9::D3DSAMPLERSTATETYPE stateType = GetSamplerStateType9(Type);
 
-    if (unlikely(m_d3d8Options.shadowPerspectiveDivide && Type == D3DTSS_TEXTURETRANSFORMFLAGS)) {
-      // Splinter Cell: Ignore requests to change texture transform flags
-      // to 0 while shadow mapping perspective divide mode is enabled
-      if (m_shadowPerspectiveDivide && (Stage == 0 || Stage == 1))
-        return D3D_OK;
-    }
+    // Splinter Cell: Ignore requests to change texture transform flags for the first two
+    // stages to D3DTTFF_DISABLE while shadow mapping perspective divide mode is enabled
+    if (unlikely(m_shadowPerspectiveDivide && Type == D3DTSS_TEXTURETRANSFORMFLAGS && Stage < 2u))
+      return D3D_OK;
 
     if (stateType != -1u) {
       // if the type has been remapped to a sampler state type:
