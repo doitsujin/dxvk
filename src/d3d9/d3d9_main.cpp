@@ -29,6 +29,10 @@ namespace dxvk {
 extern "C" {
 
   DLLEXPORT IDirect3D9* __stdcall Direct3DCreate9(UINT nSDKVersion) {
+    // Reject invalid SDK versions (0 / pre-DX9.0); bit 31 is D3D_DEBUG_INFO.
+    if ((nSDKVersion & 0x7FFFFFFFu) < 31u)
+      return nullptr;
+
     IDirect3D9Ex* pDirect3D = nullptr;
     dxvk::CreateD3D9(false, &pDirect3D, nullptr, 0);
 
@@ -36,6 +40,14 @@ extern "C" {
   }
 
   DLLEXPORT HRESULT __stdcall Direct3DCreate9Ex(UINT nSDKVersion, IDirect3D9Ex** ppDirect3D9Ex) {
+    if (!ppDirect3D9Ex)
+      return D3DERR_INVALIDCALL;
+
+    if ((nSDKVersion & 0x7FFFFFFFu) < 31u) {
+      *ppDirect3D9Ex = nullptr;
+      return D3DERR_NOTAVAILABLE;
+    }
+
     return dxvk::CreateD3D9(true, ppDirect3D9Ex, nullptr, 0);
   }
 
