@@ -3,6 +3,8 @@
 #include "d3d11_context_imm.h"
 #include "d3d11_device.h"
 
+#include "../util/util_gdi.h"
+
 namespace dxvk {
   
   D3D11Buffer::D3D11Buffer(
@@ -70,6 +72,16 @@ namespace dxvk {
       info.access |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
     }
 
+    // Shared buffers. Only export is implemented, opening a shared
+    // buffer through OpenSharedResource is not supported yet.
+    const UINT sharingFlags = D3D11_RESOURCE_MISC_SHARED
+                            | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+
+    if ((pDesc->MiscFlags & sharingFlags) && !p11on12Info) {
+      info.sharing.mode = DxvkSharedHandleMode::Export;
+      info.sharing.type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
+    }
+
     if (pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILED) {
       info.flags  |= VK_BUFFER_CREATE_SPARSE_BINDING_BIT
                   |  VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT
@@ -109,6 +121,18 @@ namespace dxvk {
       m_buffer = m_parent->GetDXVKDevice()->createBuffer(info, memoryFlags);
       m_cookie = m_buffer->cookie();
       m_mapPtr = m_buffer->mapPtr(0);
+
+      if (info.sharing.mode == DxvkSharedHandleMode::Export) {
+        if (pDesc->MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) {
+          try {
+            m_keyedMutex = new DxvkKeyedMutex(m_parent->GetDXVKDevice(), 0, false);
+          } catch (const DxvkError& e) {
+            Logger::warn("D3D11Buffer: Failed to create keyed mutex");
+          }
+        }
+
+        ExportBufferInfo();
+      }
     } else {
       m_sparseAllocator = m_parent->GetDXVKDevice()->createSparsePageAllocator();
       m_sparseAllocator->setCapacity(info.size / SparseMemoryPageSize);
@@ -124,6 +148,32 @@ namespace dxvk {
   }
   
   
+  void D3D11Buffer::ExportBufferInfo() {
+    struct d3dkmt_d3d11_desc desc = { };
+    desc.dxgi.size = sizeof(desc);
+    desc.dxgi.version = 4;
+    desc.dxgi.keyed_mutex = !!(m_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX);
+    desc.dimension = D3D11_RESOURCE_DIMENSION_BUFFER;
+    desc.d3d11_buf = m_desc;
+
+    if (m_keyedMutex) {
+      desc.dxgi.mutex_handle = m_keyedMutex->kmtGlobal();
+
+      auto syncObject = m_keyedMutex->getSyncObject();
+      desc.dxgi.sync_handle = syncObject ? syncObject->kmtGlobal() : 0;
+    }
+
+    D3DKMT_ESCAPE escape = { };
+    escape.Type = D3DKMT_ESCAPE_UPDATE_RESOURCE_WINE;
+    escape.pPrivateDriverData = &desc;
+    escape.PrivateDriverDataSize = sizeof(desc);
+    escape.hContext = m_buffer->storage()->kmtLocal();
+
+    if (D3DKMTEscape(&escape))
+      Logger::warn("D3D11Buffer: Failed to export shared buffer info");
+  }
+
+
   D3D11Buffer::~D3D11Buffer() {
     if (m_desc.CPUAccessFlags && m_11on12.Resource != nullptr)
       m_11on12.Resource->Unmap(0, nullptr);
@@ -168,6 +218,9 @@ namespace dxvk {
       *ppvObject = ref(&m_destructionNotifier);
       return S_OK;
     }
+
+    if (riid == __uuidof(IDXGIKeyedMutex))
+      return m_resource.GetKeyedMutex(ppvObject);
 
     if (logQueryInterfaceError(__uuidof(ID3D11Buffer), riid)) {
       Logger::warn("D3D11Buffer::QueryInterface: Unknown interface query");
@@ -257,6 +310,10 @@ namespace dxvk {
 
     // Mip generation obviously doesn't work for buffers
     if (pDesc->MiscFlags & D3D11_RESOURCE_MISC_GENERATE_MIPS)
+      return E_INVALIDARG;
+
+    // Windows does not allow NT handles for buffers
+    if (pDesc->MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE)
       return E_INVALIDARG;
 
     // Basic validation for tiled buffers
