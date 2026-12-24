@@ -23,9 +23,10 @@ namespace dxvk {
    * Based on PCIe IDs.
    */
   enum class DxvkGpuVendor : uint16_t {
-    Amd    = 0x1002,
-    Nvidia = 0x10de,
-    Intel  = 0x8086,
+    Amd       = 0x1002,
+    Nvidia    = 0x10de,
+    Intel     = 0x8086,
+    Qualcomm  = 0x5143,
   };
 
   /**
