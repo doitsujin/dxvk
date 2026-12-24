@@ -437,7 +437,8 @@ namespace dxvk {
 
       bool hideGpu = (adapterInfo.vendorId == uint16_t(DxvkGpuVendor::Nvidia) && hideNvidiaGpu)
                   || (adapterInfo.vendorId == uint16_t(DxvkGpuVendor::Amd) && options->hideAmdGpu)
-                  || (adapterInfo.vendorId == uint16_t(DxvkGpuVendor::Intel) && hideIntelGpu);
+                  || (adapterInfo.vendorId == uint16_t(DxvkGpuVendor::Intel) && hideIntelGpu)
+                  || (adapterInfo.vendorId == uint16_t(DxvkGpuVendor::Qualcomm) && options->hideQualcommGpu);
 
       if (hideGpu) {
         adapterInfo.vendorId = fallbackVendor;
