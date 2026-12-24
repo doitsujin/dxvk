@@ -6,72 +6,64 @@ namespace dxvk {
   
   D3D11SamplerState::D3D11SamplerState(
           D3D11Device*        device,
-    const D3D11_SAMPLER_DESC& desc)
-  : m_device(device), m_desc(desc), m_d3d10(this) {
-    DxvkSamplerCreateInfo info;
-    
+    const D3D11_SAMPLER_DESC& desc,
+          Container*          container)
+  : D3D11StateObject<ID3D11SamplerState, D3D11SamplerState>(device, container),
+    m_desc(desc), m_d3d10(this), m_destructionNotifier(this) {
+    DxvkSamplerKey info = { };
+
     // While D3D11_FILTER is technically an enum, its value bits
     // can be used to decode the filter properties more efficiently.
     const uint32_t filterBits = uint32_t(desc.Filter);
-    info.magFilter      = (filterBits & 0x04) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    info.minFilter      = (filterBits & 0x10) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    
-    // Set up the remaining properties, which are
-    // stored directly in the sampler description
-    info.mipmapMode     = (filterBits & 0x01) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    info.mipmapLodBias  = desc.MipLODBias;
-    info.mipmapLodMin   = desc.MinLOD;
-    info.mipmapLodMax   = desc.MaxLOD;
-    
-    info.useAnisotropy  = (filterBits & 0x40) ? VK_TRUE : VK_FALSE;
-    info.maxAnisotropy  = float(desc.MaxAnisotropy);
-    
-    info.addressModeU   = DecodeAddressMode(desc.AddressU);
-    info.addressModeV   = DecodeAddressMode(desc.AddressV);
-    info.addressModeW   = DecodeAddressMode(desc.AddressW);
-    
-    info.compareToDepth = (filterBits & 0x80) ? VK_TRUE : VK_FALSE;
-    info.compareOp      = DecodeCompareOp(desc.ComparisonFunc);
-    
-    for (uint32_t i = 0; i < 4; i++)
-      info.borderColor.float32[i] = desc.BorderColor[i];
-    
-    info.usePixelCoord  = VK_FALSE;  // Not supported in D3D11
-    
-    // Make sure to use a valid anisotropy value
-    if (desc.MaxAnisotropy <  1) info.maxAnisotropy =  1.0f;
-    if (desc.MaxAnisotropy > 16) info.maxAnisotropy = 16.0f;
-    
+
+    VkFilter minFilter = (filterBits & 0x10) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    VkFilter magFilter = (filterBits & 0x04) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+
+    info.setFilter(minFilter, magFilter,
+      (filterBits & 0x01) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST);
+
+    // Enforce LOD bias specified in the device options
+    float lodBias = desc.MipLODBias;
+
+    if (minFilter == VK_FILTER_LINEAR && magFilter == VK_FILTER_LINEAR) {
+      lodBias += device->GetOptions()->samplerLodBias;
+
+      if (device->GetOptions()->clampNegativeLodBias)
+        lodBias = std::max(lodBias, 0.0f);
+    }
+
+    info.setLodRange(desc.MinLOD, desc.MaxLOD, lodBias);
+
     // Enforce anisotropy specified in the device options
+    uint32_t anisotropy = (filterBits & 0x40) ? desc.MaxAnisotropy : 0u;
     int32_t samplerAnisotropyOption = device->GetOptions()->samplerAnisotropy;
 
-    if (samplerAnisotropyOption >= 0) {
-      info.useAnisotropy = samplerAnisotropyOption > 0;
-      info.maxAnisotropy = float(samplerAnisotropyOption);
-    }
-    
+    if (samplerAnisotropyOption >= 0 && minFilter == VK_FILTER_LINEAR)
+      anisotropy = samplerAnisotropyOption;
+
+    info.setAniso(anisotropy);
+
+    // Set up the remaining properties, which are
+    // stored directly in the sampler description
+    info.setAddressModes(
+      DecodeAddressMode(desc.AddressU),
+      DecodeAddressMode(desc.AddressV),
+      DecodeAddressMode(desc.AddressW));
+
+    info.setDepthCompare((filterBits & 0x180) == 0x80,
+      DecodeCompareOp(desc.ComparisonFunc));
+
+    info.setReduction(DecodeReductionMode(filterBits));
+
+    for (uint32_t i = 0; i < 4; i++)
+      info.borderColor.float32[i] = desc.BorderColor[i];
+
     m_sampler = device->GetDXVKDevice()->createSampler(info);
   }
-  
-  
+
+
   D3D11SamplerState::~D3D11SamplerState() {
     
-  }
-  
-  
-  ULONG STDMETHODCALLTYPE D3D11SamplerState::AddRef() {
-    ULONG refCount = m_refCount++;
-    if (!refCount)
-      m_device->AddRef();
-    return refCount + 1;
-  }
-
-
-  ULONG STDMETHODCALLTYPE D3D11SamplerState::Release() {
-    ULONG refCount = --m_refCount;
-    if (!refCount)
-      m_device->Release();
-    return refCount;
   }
 
 
@@ -93,15 +85,18 @@ namespace dxvk {
       *ppvObject = ref(&m_d3d10);
       return S_OK;
     }
-    
-    Logger::warn("D3D11SamplerState::QueryInterface: Unknown interface query");
-    Logger::warn(str::format(riid));
+
+    if (riid == __uuidof(ID3DDestructionNotifier)) {
+      *ppvObject = ref(&m_destructionNotifier);
+      return S_OK;
+    }
+
+    if (logQueryInterfaceError(__uuidof(ID3D11SamplerState), riid)) {
+      Logger::warn("D3D11SamplerState::QueryInterface: Unknown interface query");
+      Logger::warn(str::format(riid));
+    }
+
     return E_NOINTERFACE;
-  }
-  
-  
-  void STDMETHODCALLTYPE D3D11SamplerState::GetDevice(ID3D11Device** ppDevice) {
-    *ppDevice = ref(m_device);
   }
   
   
@@ -113,21 +108,20 @@ namespace dxvk {
   HRESULT D3D11SamplerState::NormalizeDesc(D3D11_SAMPLER_DESC* pDesc) {
     const uint32_t filterBits = uint32_t(pDesc->Filter);
     
-    if (filterBits & 0xFFFFFF2A) {
+    if (filterBits & 0xFFFFFE2A) {
       Logger::err(str::format(
         "D3D11SamplerState: Unhandled filter: ", filterBits));
       return E_INVALIDARG;
     }
     
-    if (pDesc->MaxAnisotropy <  0
-     || pDesc->MaxAnisotropy > 16) {
+    if (pDesc->MaxAnisotropy > 16) {
       return E_INVALIDARG;
     } else if ((filterBits & 0x40) == 0 /* not anisotropic */) {
       // Reset anisotropy if it is not used
       pDesc->MaxAnisotropy = 0;
     }
     
-    if (filterBits & 0x80 /* compare-to-depth */) {
+    if ((filterBits & 0x180) == 0x80 /* compare-to-depth */) {
       if (!ValidateComparisonFunc(pDesc->ComparisonFunc))
         return E_INVALIDARG;
     } else {

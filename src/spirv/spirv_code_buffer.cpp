@@ -38,7 +38,13 @@ namespace dxvk {
     
     m_ptr = m_code.size();
   }
-  
+
+
+  SpirvCodeBuffer::SpirvCodeBuffer(std::vector<uint32_t>&& data)
+  : m_code(std::move(data)), m_ptr(m_code.size()) {
+
+  }
+
   
   uint32_t SpirvCodeBuffer::allocId() {
     constexpr size_t BoundIdsOffset = 3;
@@ -47,6 +53,18 @@ namespace dxvk {
       return 0;
 
     return m_code[BoundIdsOffset]++;
+  }
+
+
+  void SpirvCodeBuffer::append(const SpirvInstruction& ins) {
+    const size_t size = m_code.size();
+
+    m_code.resize(size + ins.length());
+
+    for (uint32_t i = 0; i < ins.length(); i++)
+      m_code[size + i] = ins.arg(i);
+
+    m_ptr += ins.length();
   }
 
 

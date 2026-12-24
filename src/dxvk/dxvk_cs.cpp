@@ -31,7 +31,7 @@ namespace dxvk {
       }
 
       m_head = nullptr;
-      m_tail = nullptr;
+      m_next = &m_head;
     } else {
       while (cmd != nullptr) {
         cmd->exec(ctx);
@@ -51,7 +51,7 @@ namespace dxvk {
     }
     
     m_head = nullptr;
-    m_tail = nullptr;
+    m_next = &m_head;
 
     m_commandOffset = 0;
   }
@@ -71,7 +71,7 @@ namespace dxvk {
   DxvkCsChunk* DxvkCsChunkPool::allocChunk(DxvkCsChunkFlags flags) {
     DxvkCsChunk* chunk = nullptr;
 
-    { std::lock_guard<sync::Spinlock> lock(m_mutex);
+    { std::lock_guard<dxvk::mutex> lock(m_mutex);
       
       if (m_chunks.size() != 0) {
         chunk = m_chunks.back();
@@ -90,19 +90,22 @@ namespace dxvk {
   void DxvkCsChunkPool::freeChunk(DxvkCsChunk* chunk) {
     chunk->reset();
     
-    std::lock_guard<sync::Spinlock> lock(m_mutex);
+    std::lock_guard<dxvk::mutex> lock(m_mutex);
     m_chunks.push_back(chunk);
   }
   
   
-  DxvkCsThread::DxvkCsThread(const Rc<DxvkContext>& context)
-  : m_context(context), m_thread([this] { threadFunc(); }) {
+  DxvkCsThread::DxvkCsThread(
+    const Rc<DxvkDevice>&   device,
+    const Rc<DxvkContext>&  context)
+  : m_device(device), m_context(context),
+    m_thread([this] { threadFunc(); }) {
     
   }
   
   
   DxvkCsThread::~DxvkCsThread() {
-    { std::unique_lock<std::mutex> lock(m_mutex);
+    { std::unique_lock<dxvk::mutex> lock(m_mutex);
       m_stopped.store(true);
     }
     
@@ -111,55 +114,162 @@ namespace dxvk {
   }
   
   
-  void DxvkCsThread::dispatchChunk(DxvkCsChunkRef&& chunk) {
-    { std::unique_lock<std::mutex> lock(m_mutex);
-      m_chunksQueued.push(std::move(chunk));
-      m_chunksPending += 1;
+  uint64_t DxvkCsThread::dispatchChunk(DxvkCsChunkRef&& chunk) {
+    uint64_t seq;
+
+    { std::unique_lock<dxvk::mutex> lock(m_mutex);
+      seq = ++m_queueOrdered.seqDispatch;
+
+      auto& entry = m_queueOrdered.queue.emplace_back();
+      entry.chunk = std::move(chunk);
+      entry.seq = seq;
+
+      m_condOnAdd.notify_one();
     }
+
+    if (seq >= MaxQueuedCsChunks)
+      synchronize(seq - MaxQueuedCsChunks);
     
-    m_condOnAdd.notify_one();
+    return seq;
   }
-  
-  
-  void DxvkCsThread::synchronize() {
-    std::unique_lock<std::mutex> lock(m_mutex);
-    
-    m_condOnSync.wait(lock, [this] {
-      return !m_chunksPending.load();
-    });
+
+
+  void DxvkCsThread::injectChunk(DxvkCsQueue queue, DxvkCsChunkRef&& chunk, bool synchronize) {
+    uint64_t timeline = 0u;
+
+    { std::unique_lock<dxvk::mutex> lock(m_mutex);
+      auto& q = getQueue(queue);
+
+      if (synchronize)
+        timeline = ++q.seqDispatch;
+
+      auto& entry = q.queue.emplace_back();
+      entry.chunk = std::move(chunk);
+      entry.seq = timeline;
+
+      m_condOnAdd.notify_one();
+
+      if (queue == DxvkCsQueue::HighPriority) {
+        // Worker will check this flag after executing any
+        // chunk without causing additional lock contention
+        m_hasHighPrio.store(true);
+      }
+    }
+
+    if (synchronize) {
+      std::unique_lock<dxvk::mutex> lock(m_counterMutex);
+
+      m_condOnSync.wait(lock, [this, queue, timeline] {
+        return getCounter(queue).load() >= timeline;
+      });
+    }
+  }
+
+
+  void DxvkCsThread::synchronize(uint64_t seq) {
+    // Avoid locking if we know the sync is a no-op, may
+    // reduce overhead if this is being called frequently
+    if (seq > m_seqOrdered.load()) {
+      // We don't need to lock the queue here, if synchronization
+      // happens while another thread is submitting then there is
+      // an inherent race anyway
+      if (seq == SynchronizeAll)
+        seq = m_queueOrdered.seqDispatch;
+
+      auto t0 = dxvk::high_resolution_clock::now();
+
+      { std::unique_lock<dxvk::mutex> lock(m_counterMutex);
+        m_condOnSync.wait(lock, [this, seq] {
+          return m_seqOrdered.load() >= seq;
+        });
+      }
+
+      auto t1 = dxvk::high_resolution_clock::now();
+      auto ticks = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0);
+
+      m_device->addStatCtr(DxvkStatCounter::CsSyncCount, 1);
+      m_device->addStatCtr(DxvkStatCounter::CsSyncTicks, ticks.count());
+    }
   }
   
   
   void DxvkCsThread::threadFunc() {
     env::setThreadName("dxvk-cs");
 
-    DxvkCsChunkRef chunk;
+    // Local chunk queues, we use two queues and swap between
+    // them in order to potentially reduce lock contention.
+    std::vector<DxvkCsQueuedChunk> ordered;
+    std::vector<DxvkCsQueuedChunk> highPrio;
 
     try {
       while (!m_stopped.load()) {
-        { std::unique_lock<std::mutex> lock(m_mutex);
-          if (chunk) {
-            if (--m_chunksPending == 0)
-              m_condOnSync.notify_one();
-            
-            chunk = DxvkCsChunkRef();
-          }
-          
-          if (m_chunksQueued.size() == 0) {
-            m_condOnAdd.wait(lock, [this] {
-              return (m_chunksQueued.size() != 0)
-                  || (m_stopped.load());
+        { std::unique_lock<dxvk::mutex> lock(m_mutex);
+
+          auto pred = [this] { return
+              !m_queueOrdered.queue.empty()
+              || !m_queueHighPrio.queue.empty()
+              || m_stopped.load();
+          };
+
+          if (unlikely(!pred())) {
+            auto t0 = dxvk::high_resolution_clock::now();
+
+            m_condOnAdd.wait(lock, [&] {
+              return pred();
             });
+
+            auto t1 = dxvk::high_resolution_clock::now();
+            m_device->addStatCtr(DxvkStatCounter::CsIdleTicks, std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
           }
-          
-          if (m_chunksQueued.size() != 0) {
-            chunk = std::move(m_chunksQueued.front());
-            m_chunksQueued.pop();
-          }
+
+          std::swap(ordered, m_queueOrdered.queue);
+          std::swap(highPrio, m_queueHighPrio.queue);
+
+          m_hasHighPrio.store(false);
         }
-        
-        if (chunk)
-          chunk->executeAll(m_context.ptr());
+
+        size_t orderedIndex = 0u;
+        size_t highPrioIndex = 0u;
+
+        while (highPrioIndex < highPrio.size() || orderedIndex < ordered.size()) {
+          // Re-fill local high-priority queue if the app has queued anything up
+          // in the meantime, we want to reduce possible synchronization delays.
+          if (highPrioIndex >= highPrio.size() && m_hasHighPrio.load()) {
+            highPrio.clear();
+            highPrioIndex = 0u;
+
+            std::unique_lock<dxvk::mutex> lock(m_mutex);
+            std::swap(highPrio, m_queueHighPrio.queue);
+
+            m_hasHighPrio.store(false);
+          }
+
+          // Drain high-priority queue first
+          bool isHighPrio = highPrioIndex < highPrio.size();
+          auto& entry = isHighPrio ? highPrio[highPrioIndex++] : ordered[orderedIndex++];
+
+          m_context->addStatCtr(DxvkStatCounter::CsChunkCount, 1);
+
+          entry.chunk->executeAll(m_context.ptr());
+
+          if (entry.seq) {
+            // Use a separate mutex for the chunk counter, this will only
+            // ever be contested if synchronization is actually necessary.
+            std::lock_guard lock(m_counterMutex);
+
+            auto& counter = isHighPrio ? m_seqHighPrio : m_seqOrdered;
+            counter.store(entry.seq);
+
+            m_condOnSync.notify_all();
+          }
+
+          // Immediately free the chunk to release
+          // references to any resources held by it
+          entry.chunk = DxvkCsChunkRef();
+        }
+
+        ordered.clear();
+        highPrio.clear();
       }
     } catch (const DxvkError& e) {
       Logger::err("Exception on CS thread!");

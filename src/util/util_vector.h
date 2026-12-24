@@ -18,13 +18,14 @@ namespace dxvk {
     Vector4Base(T x, T y, T z, T w)
       : x(x), y(y), z(z), w(w) { }
 
-    Vector4Base(T xyzw[4])
+    Vector4Base(const T xyzw[4])
       : x(xyzw[0]), y(xyzw[1]), z(xyzw[2]), w(xyzw[3]) { }
 
     Vector4Base(const Vector4Base<T>& other) = default;
+    Vector4Base& operator=(const Vector4Base<T>& other) = default;
 
-    inline       float& operator[](size_t index)       { return data[index]; }
-    inline const float& operator[](size_t index) const { return data[index]; }
+    inline       T& operator[](size_t index)       { return data[index]; }
+    inline const T& operator[](size_t index) const { return data[index]; }
 
     bool operator==(const Vector4Base<T>& other) const {
       for (uint32_t i = 0; i < 4; i++) {
@@ -146,13 +147,7 @@ namespace dxvk {
   using Vector4  = Vector4Base<float>;
   using Vector4i = Vector4Base<int>;
 
-  inline Vector4 replaceNaN(Vector4 a) {
-    Vector4 result;
-    __m128 value = _mm_load_ps(a.data);
-    __m128 mask  = _mm_cmpeq_ps(value, value);
-           value = _mm_and_ps(value, mask);
-    _mm_store_ps(result.data, value);
-    return result;
-  }
+  static_assert(sizeof(Vector4)  == sizeof(float) * 4);
+  static_assert(sizeof(Vector4i) == sizeof(int)   * 4);
 
 }

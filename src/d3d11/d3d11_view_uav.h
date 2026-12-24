@@ -29,8 +29,6 @@ namespace dxvk {
     
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) final;
     
-    void STDMETHODCALLTYPE GetDevice(ID3D11Device** ppDevice) final;
-    
     void STDMETHODCALLTYPE GetResource(ID3D11Resource** ppResource) final;
     
     void STDMETHODCALLTYPE GetDesc(D3D11_UNORDERED_ACCESS_VIEW_DESC* pDesc) final;
@@ -43,6 +41,10 @@ namespace dxvk {
 
     BOOL HasBindFlag(UINT Flags) const {
       return m_info.BindFlags & Flags;
+    }
+
+    BOOL HasCounter() const {
+      return m_counterView != nullptr;
     }
 
     D3D11_RESOURCE_DIMENSION GetResourceType() const {
@@ -59,10 +61,8 @@ namespace dxvk {
       return m_imageView;
     }
     
-    DxvkBufferSlice GetCounterSlice() const {
-      return m_counterBuffer != nullptr
-        ? DxvkBufferSlice(m_counterBuffer)
-        : DxvkBufferSlice();
+    Rc<DxvkBufferView> GetCounterView() const {
+      return m_counterView;
     }
     
     static HRESULT GetDescFromResource(
@@ -70,23 +70,28 @@ namespace dxvk {
             D3D11_UNORDERED_ACCESS_VIEW_DESC1* pDesc);
     
     static D3D11_UNORDERED_ACCESS_VIEW_DESC1 PromoteDesc(
-      const D3D11_UNORDERED_ACCESS_VIEW_DESC*  pDesc);
+      const D3D11_UNORDERED_ACCESS_VIEW_DESC*  pDesc,
+            UINT                               Plane);
     
     static HRESULT NormalizeDesc(
             ID3D11Resource*                    pResource,
             D3D11_UNORDERED_ACCESS_VIEW_DESC1* pDesc);
     
+    static UINT GetPlaneSlice(
+      const D3D11_UNORDERED_ACCESS_VIEW_DESC1* pDesc);
+
   private:
     
-    Com<D3D11Device>                  m_device;
     ID3D11Resource*                   m_resource;
     D3D11_UNORDERED_ACCESS_VIEW_DESC1 m_desc;
     D3D11_VK_VIEW_INFO                m_info;
     Rc<DxvkBufferView>                m_bufferView;
     Rc<DxvkImageView>                 m_imageView;
-    Rc<DxvkBuffer>                    m_counterBuffer;
+    Rc<DxvkBufferView>                m_counterView;
 
-    Rc<DxvkBuffer> CreateCounterBuffer();
+    D3DDestructionNotifier            m_destructionNotifier;
+
+    Rc<DxvkBufferView> CreateCounterBufferView();
     
   };
   

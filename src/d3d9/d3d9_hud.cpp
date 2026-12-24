@@ -2,34 +2,96 @@
 
 namespace dxvk::hud {
 
-  HudSamplerCount::HudSamplerCount(D3D9DeviceEx* device)
-    : m_device       (device)
-    , m_samplerCount ("0"){
+  HudTextureMemory::HudTextureMemory(D3D9DeviceEx* device)
+  : m_device          (device)
+  , m_allocatedString ("")
+  , m_mappedString    ("") { }
+
+
+  void HudTextureMemory::update(
+          Presenter&                              presenter,
+          dxvk::high_resolution_clock::time_point time) {
+    auto stats = m_device->GetAllocator()->getStats();
+
+    m_maxAllocated = std::max(m_maxAllocated, stats.memoryAllocated);
+    m_maxUsed = std::max(m_maxUsed, stats.memoryUsed);
+    m_maxMapped = std::max(m_maxMapped, stats.memoryMapped);
+
+    auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(time - m_lastUpdate);
+
+    if (elapsed.count() < UpdateInterval)
+      return;
+
+    m_allocatedString = str::format(m_maxAllocated >> 20, " MB (Used: ", m_maxUsed >> 20, " MB)");
+    m_mappedString = str::format(m_maxMapped >> 20, " MB");
+    m_maxAllocated = 0;
+    m_maxUsed = 0;
+    m_maxMapped = 0;
+    m_lastUpdate = time;
+  }
+
+
+  HudPos HudTextureMemory::render(
+    const Rc<DxvkCommandList>&ctx,
+    const HudPipelineKey&     key,
+    const HudOptions&         options,
+          HudRenderer&        renderer,
+          HudPos              position) {
+    position.y += 16;
+    renderer.drawText(16, position, 0xffc0ff00u, "Mappable:");
+    renderer.drawText(16, { position.x + 120, position.y }, 0xffffffffu, m_allocatedString);
+
+    position.y += 20;
+    renderer.drawText(16, position, 0xffc0ff00u, "Mapped:");
+    renderer.drawText(16, { position.x + 120, position.y }, 0xffffffffu, m_mappedString);
+
+    position.y += 8;
+    return position;
+  }
+
+
+  HudSWVPState::HudSWVPState(D3D9DeviceEx* device)
+  : m_device(device)  {
 
   }
 
 
-  void HudSamplerCount::update(dxvk::high_resolution_clock::time_point time) {
-    m_samplerCount = str::format(m_device->GetSamplerCount());
+  void HudSWVPState::update(
+          Presenter&                              presenter,
+          dxvk::high_resolution_clock::time_point time) {
+    m_swvpShaderCount = str::format(m_device->GetSWVPShaderCount());
+
+    if (m_device->IsSWVP()) {
+      if (m_device->CanOnlySWVP()) {
+        m_isSWVPText = "SWVP";
+      } else {
+        m_isSWVPText = "SWVP (Mixed)";
+      }
+    } else {
+      if (m_device->CanSWVP()) {
+        m_isSWVPText = "HWVP (Mixed)";
+      } else {
+        m_isSWVPText = "HWVP";
+      }
+    }
   }
 
 
-  HudPos HudSamplerCount::render(
-          HudRenderer&      renderer,
-          HudPos            position) {
-    position.y += 16.0f;
+  HudPos HudSWVPState::render(
+    const Rc<DxvkCommandList>&ctx,
+    const HudPipelineKey&     key,
+    const HudOptions&         options,
+          HudRenderer&        renderer,
+          HudPos              position) {
+    position.y += 16;
+    renderer.drawText(16, position, 0xffc0ff00u, "Vertex Processing:");
+    renderer.drawText(16, { position.x + 240, position.y }, 0xffffffffu, m_isSWVPText);
 
-    renderer.drawText(16.0f,
-      { position.x, position.y },
-      { 0.0f, 1.0f, 0.75f, 1.0f },
-      "Samplers:");
+    position.y += 20;
+    renderer.drawText(16, position, 0xffc0ff00u, "SWVP Shaders:");
+    renderer.drawText(16, { position.x + 168, position.y }, 0xffffffffu, m_swvpShaderCount);
 
-    renderer.drawText(16.0f,
-      { position.x + 120.0f, position.y },
-      { 1.0f, 1.0f, 1.0f, 1.0f },
-      m_samplerCount);
-
-    position.y += 8.0f;
+    position.y += 8;
     return position;
   }
 

@@ -1,14 +1,18 @@
 #pragma once
 
-#include <spirv/spirv.hpp>
-
 #include <iostream>
+#include <utility>
 #include <vector>
 
 #include "spirv_instruction.h"
 
 namespace dxvk {
   
+  /** SPIR-V version token builder */
+  constexpr uint32_t spvVersion(uint32_t major, uint32_t minor) {
+    return (major << 16) | (minor << 8);
+  }
+
   /**
    * \brief SPIR-V code buffer
    * 
@@ -22,14 +26,20 @@ namespace dxvk {
     
     SpirvCodeBuffer();
     explicit SpirvCodeBuffer(uint32_t size);
+    SpirvCodeBuffer(const SpirvCodeBuffer &) = default;
+    SpirvCodeBuffer(SpirvCodeBuffer &&) = default;
     SpirvCodeBuffer(uint32_t size, const uint32_t* data);
     SpirvCodeBuffer(std::istream& stream);
+    SpirvCodeBuffer(std::vector<uint32_t>&& data);
     
     template<size_t N>
     SpirvCodeBuffer(const uint32_t (&data)[N])
     : SpirvCodeBuffer(N, data) { }
     
     ~SpirvCodeBuffer();
+
+    SpirvCodeBuffer &operator=(const SpirvCodeBuffer &) = default;
+    SpirvCodeBuffer &operator=(SpirvCodeBuffer &&) = default;
     
     /**
      * \brief Code data
@@ -85,6 +95,14 @@ namespace dxvk {
      */
     uint32_t allocId();
     
+    /**
+     * \brief Appends an instruction
+     *
+     * Slightly faster than individually adding words.
+     * \param [in] ins Instruction
+     */
+    void append(const SpirvInstruction& ins);
+
     /**
      * \brief Merges two code buffers
      * 
@@ -208,9 +226,10 @@ namespace dxvk {
      * After this call, new instructions will be
      * appended to the stream. In other words,
      * this will restore default behaviour.
+     * \returns Previous instruction pointer
      */
-    void endInsertion() {
-      m_ptr = m_code.size();
+    size_t endInsertion() {
+      return std::exchange(m_ptr, m_code.size());
     }
     
   private:

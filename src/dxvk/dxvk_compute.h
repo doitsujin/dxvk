@@ -1,13 +1,11 @@
 #pragma once
 
-#include <atomic>
+#include <optional>
 #include <vector>
 
 #include "dxvk_bind_mask.h"
 #include "dxvk_graphics_state.h"
-#include "dxvk_pipecache.h"
 #include "dxvk_pipelayout.h"
-#include "dxvk_resource.h"
 #include "dxvk_shader.h"
 #include "dxvk_stats.h"
 
@@ -15,7 +13,9 @@ namespace dxvk {
   
   class DxvkDevice;
   class DxvkPipelineManager;
-  
+  struct DxvkPipelineStats;
+
+
   /**
    * \brief Shaders used in compute pipelines
    */
@@ -27,7 +27,7 @@ namespace dxvk {
     }
 
     size_t hash() const {
-      return DxvkShader::getHash(cs);
+      return DxvkShader::getCookie(cs);
     }
   };
 
@@ -35,44 +35,12 @@ namespace dxvk {
   /**
    * \brief Compute pipeline instance
    */
-  class DxvkComputePipelineInstance {
+  struct DxvkComputePipelineInstance {
+    DxvkComputePipelineInstance() { }
+    DxvkComputePipelineInstance(VkPipeline handle_)
+    : handle(handle_) { }
 
-  public:
-
-    DxvkComputePipelineInstance()
-    : m_stateVector (),
-      m_pipeline    (VK_NULL_HANDLE) { }
-
-    DxvkComputePipelineInstance(
-      const DxvkComputePipelineStateInfo& state,
-            VkPipeline                    pipe)
-    : m_stateVector (state),
-      m_pipeline    (pipe) { }
-
-    /**
-     * \brief Checks for matching pipeline state
-     * 
-     * \param [in] stateVector Graphics pipeline state
-     * \param [in] renderPass Render pass handle
-     * \returns \c true if the specialization is compatible
-     */
-    bool isCompatible(const DxvkComputePipelineStateInfo& state) const {
-      return m_stateVector == state;
-    }
-
-    /**
-     * \brief Retrieves pipeline
-     * \returns The pipeline handle
-     */
-    VkPipeline pipeline() const {
-      return m_pipeline;
-    }
-
-  private:
-
-    DxvkComputePipelineStateInfo m_stateVector;
-    VkPipeline                   m_pipeline;
-
+    VkPipeline handle = VK_NULL_HANDLE;
   };
   
   
@@ -89,8 +57,10 @@ namespace dxvk {
   public:
     
     DxvkComputePipeline(
+            DxvkDevice*                 device,
             DxvkPipelineManager*        pipeMgr,
-            DxvkComputePipelineShaders  shaders);
+            DxvkComputePipelineShaders  shaders,
+            DxvkShaderPipelineLibrary*  library);
 
     ~DxvkComputePipeline();
     
@@ -103,15 +73,22 @@ namespace dxvk {
     }
     
     /**
-     * \brief Pipeline layout
-     * 
-     * Stores the pipeline layout and the descriptor set
-     * layout, as well as information on the resource
-     * slots used by the pipeline.
+     * \brief Queries pipeline layout
      * \returns Pipeline layout
      */
-    DxvkPipelineLayout* layout() const {
-      return m_layout.ptr();
+    const DxvkPipelineBindings* getLayout() const {
+      return &m_layout;
+    }
+
+    /**
+     * \brief Queries spec constant mask
+     *
+     * This only includes user spec constants.
+     * \returns Bit mask of used spec constants
+     */
+    uint32_t getSpecConstantMask() const {
+      constexpr uint32_t globalMask = (1u << MaxNumSpecConstants) - 1;
+      return m_shaders.cs->metadata().specConstantMask & globalMask;
     }
     
     /**
@@ -132,19 +109,35 @@ namespace dxvk {
      */
     void compilePipeline(
       const DxvkComputePipelineStateInfo& state);
-    
+
+    /**
+     * \brief Debug name
+     *
+     * Consists of the compute shader's debug name.
+     * \returns Debug name
+     */
+    const char* debugName() const {
+      return m_debugName.c_str();
+    }
+
   private:
     
-    Rc<vk::DeviceFn>            m_vkd;
-    DxvkPipelineManager*        m_pipeMgr;
+    DxvkDevice*                 m_device = nullptr;
+    DxvkPipelineStats*          m_stats = nullptr;
+
+    DxvkShaderPipelineLibrary*  m_library = nullptr;
+    std::optional<VkPipeline>   m_libraryHandle;
 
     DxvkComputePipelineShaders  m_shaders;
-    DxvkDescriptorSlotMapping   m_slotMapping;
+    DxvkPipelineBindings        m_layout;
     
-    Rc<DxvkPipelineLayout>      m_layout;
-    
-    sync::Spinlock                           m_mutex;
-    std::vector<DxvkComputePipelineInstance> m_pipelines;
+    std::string                 m_debugName;
+
+    alignas(CACHE_LINE_SIZE)
+    dxvk::mutex                             m_mutex;
+    DxvkPipelineVariantTable<
+      DxvkComputePipelineStateInfo,
+      DxvkComputePipelineInstance>          m_pipelines;
     
     DxvkComputePipelineInstance* createInstance(
       const DxvkComputePipelineStateInfo& state);
@@ -158,9 +151,12 @@ namespace dxvk {
     void destroyPipeline(
             VkPipeline                    pipeline);
 
-    void writePipelineStateToCache(
+    void logPipelineState(
+            LogLevel                      level,
       const DxvkComputePipelineStateInfo& state) const;
-    
+
+    std::string createDebugName() const;
+
   };
   
 }

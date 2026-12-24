@@ -1,13 +1,6 @@
-/* GCC 13+/libstdc++ no longer transitively pulls in <utility> through
- * the other STL headers used in this translation unit.  The std::move,
- * std::forward, and std::swap calls below would fail to compile against
- * a strict modern libstdc++ without an explicit include here.  This
- * applies to the dxvk 1.7.2 source tree built against post-bullseye
- * toolchains. */
-#include <utility>
-
 #include "dxgi_factory.h"
 #include "dxgi_include.h"
+
 namespace dxvk {
   
   Logger Logger::s_instance("dxgi.log");
@@ -46,7 +39,7 @@ extern "C" {
     static bool enabled = false;
 
     if (std::exchange(enabled, true))
-      return 0x887a0036; // DXGI_ERROR_ALREADY_EXISTS;
+      return DXGI_ERROR_ALREADY_EXISTS;
 
     dxvk::Logger::warn("DXGIDeclareAdapterRemovalSupport: Stub");
     return S_OK;

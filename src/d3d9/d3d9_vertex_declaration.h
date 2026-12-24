@@ -7,7 +7,7 @@
 
 namespace dxvk {
 
-  enum D3D9VertexDeclFlag {
+  enum class D3D9VertexDeclFlag {
     HasColor0,
     HasColor1,
     HasPositionT,
@@ -50,23 +50,43 @@ namespace dxvk {
       return m_elements;
     }
 
-    UINT GetSize() const {
-      if (m_elements.size() == 0)
-        return 0;
-
-      auto& end = m_elements.back();
-      return end.Offset + GetDecltypeSize(D3DDECLTYPE(end.Type));
+    UINT GetSize(UINT Stream) const {
+      return m_sizes[Stream];
     }
 
     bool TestFlag(D3D9VertexDeclFlag flag) const {
       return m_flags.test(flag);
     }
 
+    D3D9VertexDeclFlags GetFlags() const {
+      return m_flags;
+    }
+
     uint32_t GetTexcoordMask() const {
       return m_texcoordMask;
     }
 
+    uint32_t GetStreamMask() const {
+      return m_streamMask;
+    }
+
   private:
+
+    bool MapD3DDeclToFvf(
+      const D3DVERTEXELEMENT9& element,
+            DWORD fvf,
+            DWORD& outFvf,
+            DWORD& texCountPostUpdate);
+
+    DWORD MapD3D9VertexElementsToFvf();
+
+    DWORD MapD3DDeclTypeFloatToFvfXYZBn(BYTE type);
+
+    bool MapD3DDeclUsageTexCoordToFvfTexCoordSize(
+      const D3DVERTEXELEMENT9& element,
+            DWORD fvf,
+            DWORD& outFvf,
+            DWORD& texCountPostUpdate);
 
     void Classify();
 
@@ -77,6 +97,10 @@ namespace dxvk {
     DWORD                          m_fvf;
 
     uint32_t                       m_texcoordMask = 0;
+
+    uint32_t                       m_streamMask = 0;
+
+    std::array<uint32_t, caps::MaxStreams> m_sizes = {};
 
   };
 

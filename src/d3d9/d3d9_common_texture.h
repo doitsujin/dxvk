@@ -1,18 +1,15 @@
 #pragma once
-/* GCC 13+/libstdc++ no longer transitively pulls in <utility> through
- * the other STL headers used in this translation unit.  The std::move,
- * std::forward, and std::swap calls below would fail to compile against
- * a strict modern libstdc++ without an explicit include here.  This
- * applies to the dxvk 1.7.2 source tree built against post-bullseye
- * toolchains. */
-#include <utility>
-
 
 #include "d3d9_format.h"
 #include "d3d9_util.h"
 #include "d3d9_caps.h"
+#include "d3d9_interop.h"
+
 #include "../dxvk/dxvk_device.h"
+
 #include "../util/util_bit.h"
+#include "../util/util_unmap.h"
+
 namespace dxvk {
 
   class D3D9DeviceEx;
@@ -27,6 +24,7 @@ namespace dxvk {
     D3D9_COMMON_TEXTURE_MAP_MODE_NONE,      ///< No mapping available
     D3D9_COMMON_TEXTURE_MAP_MODE_BACKED,    ///< Mapped image through buffer
     D3D9_COMMON_TEXTURE_MAP_MODE_SYSTEMMEM, ///< Only a buffer - no image
+    D3D9_COMMON_TEXTURE_MAP_MODE_UNMAPPABLE,   ///< Non-Vulkan memory that can be unmapped
   };
   
   /**
@@ -44,9 +42,15 @@ namespace dxvk {
     DWORD               Usage;
     D3D9Format          Format;
     D3DPOOL             Pool;
-    BOOL                Discard;
     D3DMULTISAMPLE_TYPE MultiSample;
     DWORD               MultisampleQuality;
+    bool                Discard;
+    bool                IsBackBuffer;
+    bool                IsAttachmentOnly;
+    bool                IsLockable;
+
+    // Additional parameters for ID3D9VkInteropDevice
+    VkImageUsageFlags   ImageUsage = 0;
   };
 
   struct D3D9ColorView {
@@ -71,10 +75,15 @@ namespace dxvk {
 
   public:
 
+    static constexpr UINT AllLayers = std::numeric_limits<uint32_t>::max();
+
     D3D9CommonTexture(
             D3D9DeviceEx*             pDevice,
+            IUnknown*                 pInterface,
       const D3D9_COMMON_TEXTURE_DESC* pDesc,
-            D3DRESOURCETYPE           ResourceType);
+            D3DRESOURCETYPE           ResourceType,
+            HANDLE*                   pSharedHandle,
+            void*                     pImportedPointer);
 
     ~D3D9CommonTexture();
 
@@ -101,7 +110,7 @@ namespace dxvk {
      * \brief Vulkan Format
      * \returns The Vulkan format of the resource
      */
-    const D3D9_VK_FORMAT_MAPPING GetFormatMapping() const {
+    const D3D9_VK_FORMAT_MAPPING& GetFormatMapping() const {
       return m_mapping;
     }
 
@@ -126,7 +135,7 @@ namespace dxvk {
      * Note, this will be nullptr if the map mode is D3D9_COMMON_TEXTURE_MAP_MODE_SYSTEMMEM
      * \returns The DXVK image
      */
-    Rc<DxvkImage> GetImage() const {
+    const Rc<DxvkImage>& GetImage() const {
       return m_image;
     }
 
@@ -136,28 +145,28 @@ namespace dxvk {
      * as the main image
      * \returns An image with identical info, but 1 sample
      */
-    Rc<DxvkImage> GetResolveImage() {
+    const Rc<DxvkImage>& GetResolveImage() {
       if (unlikely(m_resolveImage == nullptr))
         m_resolveImage = CreateResolveImage();
 
       return m_resolveImage;
     }
 
-    Rc<DxvkBuffer> GetBuffer(UINT Subresource) {
-      return m_buffers[Subresource];
+    /**
+     * \brief Returns a pointer to the internal data used for LockRect/LockBox
+     *
+     * This works regardless of the map mode used by this texture
+     * and will map the memory if necessary.
+     * \param [in] Subresource Subresource index
+     * @return Pointer to locking data
+     */
+    void* GetData(UINT Subresource);
+
+    const Rc<DxvkBuffer>& GetBuffer() const {
+      return m_buffer;
     }
 
-
-    DxvkBufferSliceHandle GetMappedSlice(UINT Subresource) {
-      return m_mappedSlices[Subresource];
-    }
-
-
-    DxvkBufferSliceHandle DiscardMapSlice(UINT Subresource) {
-      DxvkBufferSliceHandle handle = m_buffers[Subresource]->allocSlice();
-      m_mappedSlices[Subresource] = handle;
-      return handle;
-    }
+    DxvkBufferSlice GetBufferSlice(UINT Subresource);
 
     /**
      * \brief Computes subresource from the subresource index
@@ -178,12 +187,48 @@ namespace dxvk {
      * Fills in undefined values and validates the texture
      * parameters. Any error returned by this method should
      * be forwarded to the application.
+     * \param [in] pDevice D3D9 device
+     * \param [in] ResourceType Resource type
      * \param [in,out] pDesc Texture description
      * \returns \c S_OK if the parameters are valid
      */
     static HRESULT NormalizeTextureProperties(
             D3D9DeviceEx*              pDevice,
+            D3DRESOURCETYPE            ResourceType,
             D3D9_COMMON_TEXTURE_DESC*  pDesc);
+
+    /**
+     * \brief Validates the D3DUSAGES in CreateXYZEx functions
+     *
+     * \param Usage Usage flags passed to the create function
+     * \param pSharedHandle Shared handle passed to the create function
+     * \return true if the passed flags combined with the handle are fine, false if not.
+     */
+    static HRESULT ValidateExUsages(DWORD Usage, HANDLE* pSharedHandle) {
+      // The new Create functions added in 9Ex only accept the new USAGE flags added with 9Ex.
+      // Yes, it actually fails when explicitly passing D3DUSAGE_RENDERTARGET in CreateRenderTargetEx
+      // and D3DUSAGE_DEPTHSTENCIL in CreateDepthStencilSurfaceEx.
+      if (unlikely(Usage & ~(D3DUSAGE_RESTRICTED_CONTENT | D3DUSAGE_RESTRICT_SHARED_RESOURCE | D3DUSAGE_RESTRICT_SHARED_RESOURCE_DRIVER)))
+        return false;
+
+      // The shared flags only work if a shared handle is passed.
+      if (unlikely((Usage & (D3DUSAGE_RESTRICT_SHARED_RESOURCE | D3DUSAGE_RESTRICT_SHARED_RESOURCE_DRIVER)) != 0
+        && pSharedHandle == nullptr))
+        return false;
+
+      return true;
+    }
+
+    /**
+     * \brief Returns whether a Vulkan image is used for this D3D9 texture
+     *
+     * \param pDesc The texture description
+     */
+    static bool TextureUsesImage(const D3D9_COMMON_TEXTURE_DESC* pDesc) {
+      return pDesc->Pool   != D3DPOOL_SYSTEMMEM
+          && pDesc->Pool   != D3DPOOL_SCRATCH
+          && pDesc->Format != D3D9Format::NULL_FORMAT;
+    }
 
     /**
      * \brief Shadow
@@ -194,6 +239,38 @@ namespace dxvk {
     }
 
     /**
+     * \brief Cube
+     * \returns Whether the texture is a cube map
+     */
+    bool IsCube() const {
+      return m_type == D3DRTYPE_CUBETEXTURE;
+    }
+
+    /**
+     * \brief Dref Clamp
+     * \returns Whether the texture emulates an UNORM format with D32f
+     */
+    bool IsUpgradedToD32f() const {
+      return m_upgradedToD32f;
+    }
+
+    /**
+     * \brief FETCH4 compatibility
+     * \returns Whether the format of the texture supports the FETCH4 hack
+     */
+    bool SupportsFetch4() const {
+      return m_supportsFetch4;
+    }
+
+    /**
+     * \brief Null
+     * \returns Whether the texture is D3DFMT_NULL or not
+     */
+    bool IsNull() const {
+      return m_desc.Format == D3D9Format::NULL_FORMAT;
+    }
+
+    /**
      * \brief Subresource
      * \returns The subresource idx of a given face and mip level
      */
@@ -201,32 +278,17 @@ namespace dxvk {
       return Face * m_desc.MipLevels + MipLevel;
     }
 
-    /**
-     * \brief Creates buffers
-     * Creates mapping and staging buffers for all subresources
-     * allocates new buffers if necessary
-     */
-    void CreateBuffers() {
-      const uint32_t count = CountSubresources();
-      for (uint32_t i = 0; i < count; i++)
-        CreateBufferSubresource(i);
+    void UnmapData() {
+      m_data.unmap();
     }
-
-    /**
-     * \brief Creates a buffer
-     * Creates mapping and staging buffers for a given subresource
-     * allocates new buffers if necessary
-     * \returns Whether an allocation happened
-     */
-    bool CreateBufferSubresource(UINT Subresource);
 
     /**
      * \brief Destroys a buffer
      * Destroys mapping and staging buffers for a given subresource
      */
-    void DestroyBufferSubresource(UINT Subresource) {
-      m_buffers[Subresource] = nullptr;
-      SetDirty(Subresource, true);
+    void DestroyBuffer() {
+      m_buffer = nullptr;
+      MarkAllNeedReadback();
     }
 
     bool IsDynamic() const {
@@ -297,79 +359,171 @@ namespace dxvk {
       return util::computeMipLevelExtent(GetExtent(), MipLevel);
     }
 
-    bool MarkHazardous() {
-      return std::exchange(m_hazardous, true);
+    bool MarkTransitionedToHazardLayout() {
+      return std::exchange(m_transitionedToHazardLayout, true);
     }
 
-    D3DRESOURCETYPE GetType() {
+    bool HasBeenTransitionedToHazardLayout() const {
+      return m_transitionedToHazardLayout;
+    }
+
+    D3DRESOURCETYPE GetType() const {
       return m_type;
     }
 
-    const D3D9_VK_FORMAT_MAPPING& GetMapping() { return m_mapping; }
+    uint32_t GetPlaneCount() const;
+
+    D3DPOOL GetPool() const { return m_desc.Pool; }
+
+    const D3D9_VK_FORMAT_MAPPING& GetMapping() const { return m_mapping; }
 
     void SetLocked(UINT Subresource, bool value) { m_locked.set(Subresource, value); }
 
     bool GetLocked(UINT Subresource) const { return m_locked.get(Subresource); }
 
-    void SetDirty(UINT Subresource, bool value) { m_dirty.set(Subresource, value); }
+    bool IsAnySubresourceLocked() const { return m_locked.any(); }
 
-    bool GetDirty(UINT Subresource) const { return m_dirty.get(Subresource); }
+    void SetNeedsReadback(UINT Subresource, bool value) { m_needsReadback.set(Subresource, value); }
 
-    void MarkAllDirty() { m_dirty.setAll(); }
+    bool NeedsReadback(UINT Subresource) const { return m_needsReadback.get(Subresource); }
 
-    void SetReadOnlyLocked(UINT Subresource, bool readOnly) { return m_readOnly.set(Subresource, readOnly); }
+    bool NeedsAnyReadback() const { return m_needsReadback.any(); }
 
-    bool GetReadOnlyLocked(UINT Subresource) const { return m_readOnly.get(Subresource); }
+    void MarkAllNeedReadback() { m_needsReadback.setAll(); }
 
     const Rc<DxvkImageView>& GetSampleView(bool srgb) const {
       return m_sampleView.Pick(srgb && IsSrgbCompatible());
-    }
-
-    VkImageLayout DetermineRenderTargetLayout() const {
-      return m_image != nullptr &&
-             m_image->info().tiling == VK_IMAGE_TILING_OPTIMAL &&
-            !m_hazardous
-        ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-        : VK_IMAGE_LAYOUT_GENERAL;
-    }
-
-    VkImageLayout DetermineDepthStencilLayout(bool write, bool hazardous) const {
-      VkImageLayout layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-
-      if (unlikely(hazardous)) {
-        layout = write
-          ? VK_IMAGE_LAYOUT_GENERAL
-          : VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
-      }
-
-      if (unlikely(m_image->info().tiling != VK_IMAGE_TILING_OPTIMAL))
-        layout = VK_IMAGE_LAYOUT_GENERAL;
-
-      return layout;
     }
 
     Rc<DxvkImageView> CreateView(
             UINT                   Layer,
             UINT                   Lod,
             VkImageUsageFlags      UsageFlags,
+            VkImageLayout          Layout,
             bool                   Srgb);
     D3D9SubresourceBitset& GetUploadBitmask() { return m_needsUpload; }
 
+    void SetAllNeedUpload() {
+      if (likely(!IsAutomaticMip())) {
+        m_needsUpload.setAll();
+      } else {
+        for (uint32_t a = 0; a < m_desc.ArraySize; a++) {
+          for (uint32_t m = 0; m < ExposedMipLevels(); m++) {
+            SetNeedsUpload(CalcSubresource(a, m), true);
+          }
+        }
+      }
+    }
     void SetNeedsUpload(UINT Subresource, bool upload) { m_needsUpload.set(Subresource, upload); }
-    bool GetNeedsUpload(UINT Subresource) const        { return m_needsUpload.get(Subresource); }
+    bool NeedsUpload(UINT Subresource) const { return m_needsUpload.get(Subresource); }
     bool NeedsAnyUpload() { return m_needsUpload.any(); }
-    void ClearNeedsUpload() { return m_needsUpload.clearAll();  }
 
     void SetNeedsMipGen(bool value) { m_needsMipGen = value; }
     bool NeedsMipGen() const { return m_needsMipGen; }
 
-    DWORD ExposedMipLevels() { return m_exposedMipLevels; }
+    DWORD ExposedMipLevels() const { return m_exposedMipLevels; }
 
     void SetMipFilter(D3DTEXTUREFILTERTYPE filter) { m_mipFilter = filter; }
     D3DTEXTUREFILTERTYPE GetMipFilter() const { return m_mipFilter; }
 
     void PreLoadAll();
     void PreLoadSubresource(UINT Subresource);
+
+    void AddDirtyBox(CONST D3DBOX* pDirtyBox, uint32_t layer) {
+      if (pDirtyBox) {
+        D3DBOX box = *pDirtyBox;
+        if (box.Right <= box.Left
+          || box.Bottom <= box.Top
+          || box.Back <= box.Front)
+          return;
+
+        box.Right = std::min(box.Right, m_desc.Width);
+        box.Bottom = std::min(box.Bottom, m_desc.Height);
+        box.Back = std::min(box.Back, m_desc.Depth);
+
+        D3DBOX& dirtyBox = m_dirtyBoxes[layer];
+        if (dirtyBox.Left == dirtyBox.Right) {
+          dirtyBox = box;
+        } else {
+          dirtyBox.Left    = std::min(dirtyBox.Left,   box.Left);
+          dirtyBox.Right   = std::max(dirtyBox.Right,  box.Right);
+          dirtyBox.Top     = std::min(dirtyBox.Top,    box.Top);
+          dirtyBox.Bottom  = std::max(dirtyBox.Bottom, box.Bottom);
+          dirtyBox.Front   = std::min(dirtyBox.Front,  box.Front);
+          dirtyBox.Back    = std::max(dirtyBox.Back,   box.Back);
+        }
+      } else {
+        m_dirtyBoxes[layer] = { 0, 0, m_desc.Width, m_desc.Height, 0, m_desc.Depth };
+      }
+    }
+
+    void ClearDirtyBoxes() {
+      for (uint32_t i = 0; i < m_dirtyBoxes.size(); i++) {
+        m_dirtyBoxes[i] = { 0, 0, 0, 0, 0, 0 };
+      }
+    }
+
+    const D3DBOX& GetDirtyBox(uint32_t layer) const {
+      return m_dirtyBoxes[layer];
+    }
+
+    static VkImageType GetImageTypeFromResourceType(
+            D3DRESOURCETYPE  Dimension);
+
+    static VkImageViewType GetImageViewTypeFromResourceType(
+            D3DRESOURCETYPE  Dimension,
+            UINT             Layer);
+
+     /**
+     * \brief Tracks sequence number for a given subresource
+     *
+     * Stores which CS chunk the resource was last used on.
+     * \param [in] Subresource Subresource index
+     * \param [in] Seq Sequence number
+     */
+    void TrackMappingBufferSequenceNumber(UINT Subresource, uint64_t Seq) {
+      if (Subresource < m_seqs.size())
+        m_seqs[Subresource] = Seq;
+    }
+
+    /**
+     * \brief Queries sequence number for a given subresource
+     *
+     * Returns which CS chunk the resource was last used on.
+     * \param [in] Subresource Subresource index
+     * \returns Sequence number for the given subresource
+     */
+    uint64_t GetMappingBufferSequenceNumber(UINT Subresource) {
+      return Subresource < m_seqs.size()
+        ? m_seqs[Subresource]
+        : 0ull;
+    }
+
+    /**
+     * \brief Subresource size
+     * \returns Size of packed subresource level in bytes
+     */
+    VkDeviceSize GetSubresourceSize(UINT Subresource) const;
+
+    uint32_t GetTotalSize() const {
+      // Add a tiny amount of padding at the end because some games read/write OOB
+      // Medieval: Total War 1 for example seems to have an off-by-one bug in copying data for a managed texture.
+      return align(m_totalSize + 1, CACHE_LINE_SIZE);
+    }
+
+    /**
+     * \brief Creates a buffer
+     * Creates the mapping buffer if necessary
+     * \param [in] Initialize Whether to copy over existing data (or clear if there is no data)
+     * \returns Whether an allocation happened
+     */
+    const Rc<DxvkBuffer>& EnsureBufferExists(bool Initialize = true);
+
+    ID3D9VkInteropTexture* GetVkInterop() { return &m_d3d9Interop; }
+
+    void* GetImportedPointer() const { return m_importedPointer; }
+
+    void CopyBufferToImportedPointer();
 
   private:
 
@@ -380,28 +534,32 @@ namespace dxvk {
 
     Rc<DxvkImage>                 m_image;
     Rc<DxvkImage>                 m_resolveImage;
+    Rc<DxvkBuffer>                m_buffer;
+    MemoryFileRegion              m_data = { };
+
     D3D9SubresourceArray<
-      Rc<DxvkBuffer>>             m_buffers;
+      uint64_t>                   m_seqs = { };
+
     D3D9SubresourceArray<
-      DxvkBufferSliceHandle>      m_mappedSlices;
+      uint32_t>                   m_memoryOffset = { };
+
+    uint32_t                      m_totalSize = 0;
 
     D3D9_VK_FORMAT_MAPPING        m_mapping;
 
     bool                          m_shadow; //< Depth Compare-ness
+    bool                          m_upgradedToD32f; // Dref Clamp
+    bool                          m_supportsFetch4;
 
     int64_t                       m_size = 0;
 
-    bool                          m_systemmemModified = false;
-
-    bool                          m_hazardous = false;
+    bool                          m_transitionedToHazardLayout = false;
 
     D3D9ColorView                 m_sampleView;
 
     D3D9SubresourceBitset         m_locked = { };
 
-    D3D9SubresourceBitset         m_readOnly = { };
-
-    D3D9SubresourceBitset         m_dirty = { };
+    D3D9SubresourceBitset         m_needsReadback = { };
 
     D3D9SubresourceBitset         m_needsUpload = { };
 
@@ -411,47 +569,30 @@ namespace dxvk {
 
     D3DTEXTUREFILTERTYPE          m_mipFilter = D3DTEXF_LINEAR;
 
-    /**
-     * \brief Mip level
-     * \returns Size of packed mip level in bytes
-     */
-    VkDeviceSize GetMipSize(UINT Subresource) const;
+    std::array<D3DBOX, 6>         m_dirtyBoxes;
 
-    Rc<DxvkImage> CreatePrimaryImage(D3DRESOURCETYPE ResourceType, bool TryOffscreenRT) const;
+    D3D9VkInteropTexture          m_d3d9Interop;
+
+    void*                         m_importedPointer = nullptr;
+
+    Rc<DxvkImage> CreatePrimaryImage(D3DRESOURCETYPE ResourceType, HANDLE* pSharedHandle) const;
 
     Rc<DxvkImage> CreateResolveImage() const;
 
     BOOL DetermineShadowState() const;
 
+    BOOL DetermineFetch4Compatibility() const;
+
     BOOL CheckImageSupport(
       const DxvkImageCreateInfo*  pImageInfo,
             VkImageTiling         Tiling) const;
 
-    VkImageUsageFlags EnableMetaCopyUsage(
-            VkFormat              Format,
-            VkImageTiling         Tiling) const;
+    D3D9_COMMON_TEXTURE_MAP_MODE DetermineMapMode() const;
 
-    D3D9_COMMON_TEXTURE_MAP_MODE DetermineMapMode() const {
-      if (m_desc.Format == D3D9Format::NULL_FORMAT)
-        return D3D9_COMMON_TEXTURE_MAP_MODE_NONE;
+    VkImageLayout OptimizeLayout(
+            VkImageUsageFlags         Usage) const;
 
-      if (m_desc.Pool == D3DPOOL_SYSTEMMEM || m_desc.Pool == D3DPOOL_SCRATCH)
-        return D3D9_COMMON_TEXTURE_MAP_MODE_SYSTEMMEM;
-
-      return D3D9_COMMON_TEXTURE_MAP_MODE_BACKED;
-    }
-
-    static VkImageType GetImageTypeFromResourceType(
-            D3DRESOURCETYPE  Dimension);
-
-    static VkImageViewType GetImageViewTypeFromResourceType(
-            D3DRESOURCETYPE  Dimension,
-            UINT             Layer);
-
-    static VkImageLayout OptimizeLayout(
-            VkImageUsageFlags         Usage);
-
-    static constexpr UINT AllLayers = UINT32_MAX;
+    void ExportImageInfo();
 
   };
 

@@ -11,6 +11,9 @@
 #include "dxgi_output.h"
 
 #include "../util/util_luid.h"
+#include "../util/util_win32_compat.h"
+
+#include "../wsi/wsi_monitor.h"
 
 namespace dxvk {
 
@@ -60,14 +63,16 @@ namespace dxvk {
   : m_factory (factory),
     m_adapter (adapter),
     m_interop (this),
-    m_index   (index) {
+    m_index   (index),
+    m_desc    (GetAdapterDesc()),
+    m_destructionNotifier(this) {
     
   }
   
   
   DxgiAdapter::~DxgiAdapter() {
     if (m_eventThread.joinable()) {
-      std::unique_lock<std::mutex> lock(m_mutex);
+      std::unique_lock<dxvk::mutex> lock(m_mutex);
       m_eventCookie = ~0u;
       m_cond.notify_one();
 
@@ -99,9 +104,17 @@ namespace dxvk {
       *ppvObject = ref(&m_interop);
       return S_OK;
     }
+
+    if (riid == __uuidof(ID3DDestructionNotifier)) {
+      *ppvObject = ref(&m_destructionNotifier);
+      return S_OK;
+    }
     
-    Logger::warn("DxgiAdapter::QueryInterface: Unknown interface query");
-    Logger::warn(str::format(riid));
+    if (logQueryInterfaceError(__uuidof(IDXGIAdapter), riid)) {
+      Logger::warn("DxgiAdapter::QueryInterface: Unknown interface query");
+      Logger::warn(str::format(riid));
+    }
+
     return E_NOINTERFACE;
   }
   
@@ -121,10 +134,25 @@ namespace dxvk {
      || InterfaceName == __uuidof(ID3D10Device1))
       hr = S_OK;
 
-    // We can't really reconstruct the version numbers
-    // returned by Windows drivers from Vulkan data
-    if (SUCCEEDED(hr) && pUMDVersion)
-      pUMDVersion->QuadPart = ~0ull;
+    // Windows drivers return something along the lines of 35.0.xxxxx.yyyy,
+    // so just be conservative here and return a high number by default.
+    // On Nvidia UMD driver version translates to public version using the lower decimal digits, e. g., 32.0.15.7628
+    // corresponds to 576.28 and some games will check public version extracted from UMD version extracted, e. g., as
+    // (10000 * v1 % 100000 + v2) % 100000, where uint32_t v1 = LowPart >> 32, uint32_t v2 = LowPart && 0xffff
+    // (so LowPart 0xffffffff gives too low version of 155.35). 0x0013270f corresponds to [35.0.]1999.99 which converts
+    // to 999.99 public version.
+    if (SUCCEEDED(hr) && pUMDVersion) {
+      pUMDVersion->HighPart = 0x00230000u;
+      switch (DxvkGpuVendor(m_desc.VendorId)) {
+        case DxvkGpuVendor::Nvidia:
+          pUMDVersion->LowPart  = 0x0013270fu;
+          break;
+
+        default:
+          pUMDVersion->LowPart  = 0xffffffffu;
+          break;
+      }
+    }
 
     if (FAILED(hr)) {
       Logger::err("DXGI: CheckInterfaceSupport: Unsupported interface");
@@ -142,14 +170,46 @@ namespace dxvk {
     
     if (ppOutput == nullptr)
       return E_INVALIDARG;
-    
-    if (Output > 0) {
-      *ppOutput = nullptr;
+
+    auto adapterInfo = m_adapter->info();
+
+    small_vector<LUID, 2> adapterLUIDs = { };
+    small_vector<const LUID*, 2> luidPointers;
+
+    if (m_adapter->isLinkedToDGPU())
       return DXGI_ERROR_NOT_FOUND;
+
+    if (adapterInfo.luidIsValid) {
+      auto& luid = adapterLUIDs.emplace_back();
+      std::memcpy(&luid, adapterInfo.deviceLuid, sizeof(luid));
     }
-    
-    // TODO support multiple monitors
-    HMONITOR monitor = ::MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+
+    auto linkedAdapter = m_adapter->linkedIGPUAdapter();
+
+    // If either LUID is not valid, enumerate all monitors.
+    if (!adapterLUIDs.empty() && linkedAdapter != nullptr) {
+      auto linkedInfo = linkedAdapter->info();
+
+      if (linkedInfo.luidIsValid) {
+        auto& luid = adapterLUIDs.emplace_back();
+        std::memcpy(&luid, linkedInfo.deviceLuid, sizeof(luid));
+      } else {
+        adapterLUIDs.clear();
+      }
+    }
+
+    // Enumerate all monitors if the robustness fallback is active.
+    if (m_factory->UseMonitorFallback())
+      adapterLUIDs.clear();
+
+    for (const auto& luid : adapterLUIDs)
+      luidPointers.push_back(&luid);
+
+    HMONITOR monitor = wsi::enumMonitors(luidPointers.data(), luidPointers.size(), Output);
+
+    if (monitor == nullptr)
+      return DXGI_ERROR_NOT_FOUND;
+
     *ppOutput = ref(new DxgiOutput(m_factory, this, monitor));
     return S_OK;
   }
@@ -159,23 +219,16 @@ namespace dxvk {
     if (pDesc == nullptr)
       return E_INVALIDARG;
 
-    DXGI_ADAPTER_DESC3 desc;
-    HRESULT hr = GetDesc3(&desc);
-    
-    if (SUCCEEDED(hr)) {
-      std::memcpy(pDesc->Description, desc.Description, sizeof(pDesc->Description));
-      
-      pDesc->VendorId               = desc.VendorId;
-      pDesc->DeviceId               = desc.DeviceId;
-      pDesc->SubSysId               = desc.SubSysId;
-      pDesc->Revision               = desc.Revision;
-      pDesc->DedicatedVideoMemory   = desc.DedicatedVideoMemory;
-      pDesc->DedicatedSystemMemory  = desc.DedicatedSystemMemory;
-      pDesc->SharedSystemMemory     = desc.SharedSystemMemory;
-      pDesc->AdapterLuid            = desc.AdapterLuid;
-    }
-    
-    return hr;
+    std::memcpy(pDesc->Description, m_desc.Description, sizeof(pDesc->Description));
+    pDesc->VendorId               = m_desc.VendorId;
+    pDesc->DeviceId               = m_desc.DeviceId;
+    pDesc->SubSysId               = m_desc.SubSysId;
+    pDesc->Revision               = m_desc.Revision;
+    pDesc->DedicatedVideoMemory   = m_desc.DedicatedVideoMemory;
+    pDesc->DedicatedSystemMemory  = m_desc.DedicatedSystemMemory;
+    pDesc->SharedSystemMemory     = m_desc.SharedSystemMemory;
+    pDesc->AdapterLuid            = m_desc.AdapterLuid;
+    return S_OK;
   }
   
   
@@ -183,24 +236,17 @@ namespace dxvk {
     if (pDesc == nullptr)
       return E_INVALIDARG;
 
-    DXGI_ADAPTER_DESC3 desc;
-    HRESULT hr = GetDesc3(&desc);
-    
-    if (SUCCEEDED(hr)) {
-      std::memcpy(pDesc->Description, desc.Description, sizeof(pDesc->Description));
-      
-      pDesc->VendorId               = desc.VendorId;
-      pDesc->DeviceId               = desc.DeviceId;
-      pDesc->SubSysId               = desc.SubSysId;
-      pDesc->Revision               = desc.Revision;
-      pDesc->DedicatedVideoMemory   = desc.DedicatedVideoMemory;
-      pDesc->DedicatedSystemMemory  = desc.DedicatedSystemMemory;
-      pDesc->SharedSystemMemory     = desc.SharedSystemMemory;
-      pDesc->AdapterLuid            = desc.AdapterLuid;
-      pDesc->Flags                  = desc.Flags;
-    }
-    
-    return hr;
+    std::memcpy(pDesc->Description, m_desc.Description, sizeof(pDesc->Description));
+    pDesc->VendorId               = m_desc.VendorId;
+    pDesc->DeviceId               = m_desc.DeviceId;
+    pDesc->SubSysId               = m_desc.SubSysId;
+    pDesc->Revision               = m_desc.Revision;
+    pDesc->DedicatedVideoMemory   = m_desc.DedicatedVideoMemory;
+    pDesc->DedicatedSystemMemory  = m_desc.DedicatedSystemMemory;
+    pDesc->SharedSystemMemory     = m_desc.SharedSystemMemory;
+    pDesc->AdapterLuid            = m_desc.AdapterLuid;
+    pDesc->Flags                  = m_desc.Flags;
+    return S_OK;
   }
   
   
@@ -208,26 +254,19 @@ namespace dxvk {
     if (pDesc == nullptr)
       return E_INVALIDARG;
 
-    DXGI_ADAPTER_DESC3 desc;
-    HRESULT hr = GetDesc3(&desc);
-    
-    if (SUCCEEDED(hr)) {
-      std::memcpy(pDesc->Description, desc.Description, sizeof(pDesc->Description));
-      
-      pDesc->VendorId               = desc.VendorId;
-      pDesc->DeviceId               = desc.DeviceId;
-      pDesc->SubSysId               = desc.SubSysId;
-      pDesc->Revision               = desc.Revision;
-      pDesc->DedicatedVideoMemory   = desc.DedicatedVideoMemory;
-      pDesc->DedicatedSystemMemory  = desc.DedicatedSystemMemory;
-      pDesc->SharedSystemMemory     = desc.SharedSystemMemory;
-      pDesc->AdapterLuid            = desc.AdapterLuid;
-      pDesc->Flags                  = desc.Flags;
-      pDesc->GraphicsPreemptionGranularity = desc.GraphicsPreemptionGranularity;
-      pDesc->ComputePreemptionGranularity  = desc.ComputePreemptionGranularity;
-    }
-    
-    return hr;
+    std::memcpy(pDesc->Description, m_desc.Description, sizeof(pDesc->Description));
+    pDesc->VendorId               = m_desc.VendorId;
+    pDesc->DeviceId               = m_desc.DeviceId;
+    pDesc->SubSysId               = m_desc.SubSysId;
+    pDesc->Revision               = m_desc.Revision;
+    pDesc->DedicatedVideoMemory   = m_desc.DedicatedVideoMemory;
+    pDesc->DedicatedSystemMemory  = m_desc.DedicatedSystemMemory;
+    pDesc->SharedSystemMemory     = m_desc.SharedSystemMemory;
+    pDesc->AdapterLuid            = m_desc.AdapterLuid;
+    pDesc->Flags                  = m_desc.Flags;
+    pDesc->GraphicsPreemptionGranularity = m_desc.GraphicsPreemptionGranularity;
+    pDesc->ComputePreemptionGranularity  = m_desc.ComputePreemptionGranularity;
+    return S_OK;
   }
   
   
@@ -236,79 +275,7 @@ namespace dxvk {
     if (pDesc == nullptr)
       return E_INVALIDARG;
     
-    const DxgiOptions* options = m_factory->GetOptions();
-    
-    auto deviceProp = m_adapter->deviceProperties();
-    auto memoryProp = m_adapter->memoryProperties();
-    auto deviceId   = m_adapter->devicePropertiesExt().coreDeviceId;
-    
-    // Custom Vendor / Device ID
-    if (options->customVendorId >= 0)
-      deviceProp.vendorID = options->customVendorId;
-    
-    if (options->customDeviceId >= 0)
-      deviceProp.deviceID = options->customDeviceId;
-    
-    // XXX nvapi workaround for a lot of Unreal Engine 4 games
-    if (options->customVendorId < 0 && options->customDeviceId < 0
-     && options->nvapiHack && deviceProp.vendorID == uint16_t(DxvkGpuVendor::Nvidia)) {
-      Logger::info("DXGI: NvAPI workaround enabled, reporting AMD GPU");
-      deviceProp.vendorID = uint16_t(DxvkGpuVendor::Amd);
-      deviceProp.deviceID = 0x67df; /* RX 480 */
-    }
-    
-    // Convert device name
-    std::memset(pDesc->Description, 0, sizeof(pDesc->Description));
-    str::tows(deviceProp.deviceName, pDesc->Description);
-    
-    // Get amount of video memory
-    // based on the Vulkan heaps
-    VkDeviceSize deviceMemory = 0;
-    VkDeviceSize sharedMemory = 0;
-    
-    for (uint32_t i = 0; i < memoryProp.memoryHeapCount; i++) {
-      VkMemoryHeap heap = memoryProp.memoryHeaps[i];
-      
-      if (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-        deviceMemory += heap.size;
-      else
-        sharedMemory += heap.size;
-    }
-    
-    // Some games are silly and need their memory limited
-    if (options->maxDeviceMemory > 0
-     && options->maxDeviceMemory < deviceMemory)
-      deviceMemory = options->maxDeviceMemory;
-    
-    if (options->maxSharedMemory > 0
-     && options->maxSharedMemory < sharedMemory)
-      sharedMemory = options->maxSharedMemory;
-    
-    #ifndef _WIN64
-    // The value returned by DXGI is a 32-bit value
-    // on 32-bit platforms, so we need to clamp it
-    VkDeviceSize maxMemory = 0xC0000000;
-    deviceMemory = std::min(deviceMemory, maxMemory);
-    sharedMemory = std::min(sharedMemory, maxMemory);
-    #endif
-    
-    pDesc->VendorId                       = deviceProp.vendorID;
-    pDesc->DeviceId                       = deviceProp.deviceID;
-    pDesc->SubSysId                       = 0;
-    pDesc->Revision                       = 0;
-    pDesc->DedicatedVideoMemory           = deviceMemory;
-    pDesc->DedicatedSystemMemory          = 0;
-    pDesc->SharedSystemMemory             = sharedMemory;
-    pDesc->AdapterLuid                    = LUID { 0, 0 };
-    pDesc->Flags                          = DXGI_ADAPTER_FLAG3_NONE;
-    pDesc->GraphicsPreemptionGranularity  = DXGI_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
-    pDesc->ComputePreemptionGranularity   = DXGI_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
-
-    if (deviceId.deviceLUIDValid)
-      std::memcpy(&pDesc->AdapterLuid, deviceId.deviceLUID, VK_LUID_SIZE);
-    else
-      pDesc->AdapterLuid = GetAdapterLUID(m_index);
-
+    *pDesc = m_desc;
     return S_OK;
   }
 
@@ -329,26 +296,30 @@ namespace dxvk {
     VkMemoryHeapFlags heapFlagMask = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
     VkMemoryHeapFlags heapFlags    = 0;
 
-    if (MemorySegmentGroup == DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
+    // Apparently, Unreal Engine decided that not having a non-local heap equates
+    // running on a 15-year old Intel IGP and disables a bunch of effects as a
+    // result. Simply report the VRAM budgets as a workaround.
+    if (MemorySegmentGroup == DXGI_MEMORY_SEGMENT_GROUP_LOCAL || m_adapter->isUnifiedMemoryArchitecture())
       heapFlags |= VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
-    
-    pVideoMemoryInfo->Budget       = 0;
+
+    pVideoMemoryInfo->Budget = 0;
     pVideoMemoryInfo->CurrentUsage = 0;
+    pVideoMemoryInfo->AvailableForReservation = 0;
 
     for (uint32_t i = 0; i < memInfo.heapCount; i++) {
       if ((memInfo.heaps[i].heapFlags & heapFlagMask) != heapFlags)
         continue;
       
-      pVideoMemoryInfo->Budget       += memInfo.heaps[i].memoryBudget;
+      pVideoMemoryInfo->Budget += memInfo.heaps[i].memoryBudget;
       pVideoMemoryInfo->CurrentUsage += memInfo.heaps[i].memoryAllocated;
+      pVideoMemoryInfo->AvailableForReservation += memInfo.heaps[i].heapSize / 2;
     }
 
     // We don't implement reservation, but the observable
     // behaviour should match that of Windows drivers
     uint32_t segmentId = uint32_t(MemorySegmentGroup);
 
-    pVideoMemoryInfo->AvailableForReservation = pVideoMemoryInfo->Budget / 2;
-    pVideoMemoryInfo->CurrentReservation      = m_memReservation[segmentId];
+    pVideoMemoryInfo->CurrentReservation = m_memReservation[segmentId];
     return S_OK;
   }
 
@@ -386,9 +357,9 @@ namespace dxvk {
           HANDLE                        hEvent,
           DWORD*                        pdwCookie) {
     if (!hEvent || !pdwCookie)
-      return E_INVALIDARG;
+      return DXGI_ERROR_INVALID_CALL;
 
-    std::unique_lock<std::mutex> lock(m_mutex);
+    std::unique_lock<dxvk::mutex> lock(m_mutex);
     DWORD cookie = ++m_eventCookie;
 
     m_eventMap.insert({ cookie, hEvent });
@@ -413,7 +384,7 @@ namespace dxvk {
 
   void STDMETHODCALLTYPE DxgiAdapter::UnregisterVideoMemoryBudgetChangeNotification(
           DWORD                         dwCookie) {
-    std::unique_lock<std::mutex> lock(m_mutex);
+    std::unique_lock<dxvk::mutex> lock(m_mutex);
     m_eventMap.erase(dwCookie);
   }
 
@@ -428,10 +399,133 @@ namespace dxvk {
   }
 
 
+  DXGI_ADAPTER_DESC3 DxgiAdapter::GetAdapterDesc() const {
+    DXGI_ADAPTER_DESC3 desc = { };
+
+    const DxgiOptions* options = m_factory->GetOptions();
+
+    auto adapterInfo = m_adapter->info();
+
+    // Custom Vendor / Device ID
+    if (options->customVendorId >= 0)
+      adapterInfo.vendorId = options->customVendorId;
+
+    if (options->customDeviceId >= 0)
+      adapterInfo.deviceId = options->customDeviceId;
+
+    std::string description = options->customDeviceDesc.empty()
+      ? std::string(adapterInfo.deviceName)
+      : options->customDeviceDesc;
+
+    if (options->customVendorId < 0) {
+      uint16_t fallbackVendor = 0xdead;
+      uint16_t fallbackDevice = 0xbeef;
+
+      if (!options->hideAmdGpu) {
+        // AMD RX 6700 XT
+        fallbackVendor = uint16_t(DxvkGpuVendor::Amd);
+        fallbackDevice = 0x73df;
+      } else if (!options->hideNvidiaGpu) {
+        // Nvidia RTX 3060
+        fallbackVendor = uint16_t(DxvkGpuVendor::Nvidia);
+        fallbackDevice = 0x2487;
+      }
+
+      bool hideNvidiaGpu = adapterInfo.driverId == VK_DRIVER_ID_NVIDIA_PROPRIETARY
+        ? options->hideNvidiaGpu : options->hideNvkGpu;
+      bool hideIntelGpu = options->shouldHideIntelGpu();
+
+      bool hideGpu = (adapterInfo.vendorId == uint16_t(DxvkGpuVendor::Nvidia) && hideNvidiaGpu)
+                  || (adapterInfo.vendorId == uint16_t(DxvkGpuVendor::Amd) && options->hideAmdGpu)
+                  || (adapterInfo.vendorId == uint16_t(DxvkGpuVendor::Intel) && hideIntelGpu);
+
+      if (hideGpu) {
+        adapterInfo.vendorId = fallbackVendor;
+
+        if (options->customDeviceId < 0)
+          adapterInfo.deviceId = fallbackDevice;
+
+        Logger::info(str::format("DXGI: Hiding actual GPU, reporting:\n",
+                                 "  vendor ID: 0x", std::hex, adapterInfo.vendorId, "\n",
+                                 "  device ID: 0x", std::hex, adapterInfo.deviceId, "\n"));
+      }
+    }
+
+    // Convert device name
+    str::transcodeString(desc.Description,
+      sizeof(desc.Description) / sizeof(desc.Description[0]) - 1,
+      description.c_str(), description.size());
+
+    // Get amount of video memory based on the Vulkan heaps
+    VkDeviceSize deviceMemory = adapterInfo.deviceMemory;
+    VkDeviceSize sharedMemory = adapterInfo.systemMemory;
+
+    // This can happen on integrated GPUs with one memory heap, over-report
+    // here since some games may be allergic to reporting no shared memory.
+    if (!sharedMemory)
+      sharedMemory = deviceMemory;
+
+    // Some games will default to the GPU with the highest amount of dedicated memory,
+    // which can be an integrated GPU on some systems. Report available memory as shared
+    // memory and a small amount as dedicated carve-out if a dedicated GPU is present,
+    // otherwise report memory normally to not unnecessarily confuse games on Deck.
+    if ((m_adapter->isLinkedToDGPU() && adapterInfo.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)) {
+      sharedMemory = std::max(sharedMemory, deviceMemory);
+      deviceMemory = 512ull << 20;
+    }
+
+    // Make sure to never return exact powers of two outside the 32-bit range
+    // because some games don't understand the concept of actually having VRAM
+    constexpr VkDeviceSize adjustment = 32ull << 20;
+
+    if (deviceMemory && !(deviceMemory & 0xffffffffull))
+      deviceMemory -= adjustment;
+
+    if (sharedMemory && !(sharedMemory & 0xffffffffull))
+      sharedMemory -= adjustment;
+
+    // Some games are silly and need their memory limited
+    if (options->maxDeviceMemory > 0
+     && options->maxDeviceMemory < deviceMemory)
+      deviceMemory = options->maxDeviceMemory;
+
+    if (options->maxSharedMemory > 0
+     && options->maxSharedMemory < sharedMemory)
+      sharedMemory = options->maxSharedMemory;
+
+    if (env::is32BitHostPlatform()) {
+      // The value returned by DXGI is a 32-bit value
+      // on 32-bit platforms, so we need to clamp it
+      VkDeviceSize maxMemory = 0xC0000000;
+      deviceMemory = std::min(deviceMemory, maxMemory);
+      sharedMemory = std::min(sharedMemory, maxMemory);
+    }
+
+    desc.VendorId                       = adapterInfo.vendorId;
+    desc.DeviceId                       = adapterInfo.deviceId;
+    desc.SubSysId                       = 0;
+    desc.Revision                       = 0;
+    desc.DedicatedVideoMemory           = deviceMemory;
+    desc.DedicatedSystemMemory          = 0;
+    desc.SharedSystemMemory             = sharedMemory;
+    desc.AdapterLuid                    = LUID { 0, 0 };
+    desc.Flags                          = DXGI_ADAPTER_FLAG3_NONE;
+    desc.GraphicsPreemptionGranularity  = DXGI_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
+    desc.ComputePreemptionGranularity   = DXGI_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
+
+    if (adapterInfo.luidIsValid)
+      std::memcpy(&desc.AdapterLuid, adapterInfo.deviceLuid, VK_LUID_SIZE);
+    else
+      desc.AdapterLuid = GetAdapterLUID(m_index);
+
+    return desc;
+  }
+
+
   void DxgiAdapter::runEventThread() {
     env::setThreadName(str::format("dxvk-adapter-", m_index));
 
-    std::unique_lock<std::mutex> lock(m_mutex);
+    std::unique_lock<dxvk::mutex> lock(m_mutex);
     DxvkAdapterMemoryInfo memoryInfoOld = m_adapter->getMemoryHeapInfo();
 
     while (true) {

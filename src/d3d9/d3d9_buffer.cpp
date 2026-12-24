@@ -8,8 +8,11 @@ namespace dxvk {
 
   D3D9VertexBuffer::D3D9VertexBuffer(
           D3D9DeviceEx*      pDevice,
-    const D3D9_BUFFER_DESC*  pDesc)
-    : D3D9VertexBufferBase( pDevice, pDesc ) { }
+    const D3D9_BUFFER_DESC*  pDesc,
+    const bool               Extended)
+  : D3D9VertexBufferBase(pDevice, pDesc, Extended) {
+
+  }
 
 
   HRESULT STDMETHODCALLTYPE D3D9VertexBuffer::QueryInterface(
@@ -27,8 +30,11 @@ namespace dxvk {
       return S_OK;
     }
 
-    Logger::warn("D3D9VertexBuffer::QueryInterface: Unknown interface query");
-    Logger::warn(str::format(riid));
+    if (logQueryInterfaceError(__uuidof(IDirect3DVertexBuffer9), riid)) {
+      Logger::warn("D3D9VertexBuffer::QueryInterface: Unknown interface query");
+      Logger::warn(str::format(riid));
+    }
+
     return E_NOINTERFACE;
   }
 
@@ -43,15 +49,14 @@ namespace dxvk {
     if (pDesc == nullptr)
       return D3DERR_INVALIDCALL;
 
-    D3D9_BUFFER_DESC desc;
-    m_buffer.GetDesc(&desc);
+    const D3D9_BUFFER_DESC* desc = m_buffer.Desc();
 
-    pDesc->Format = static_cast<D3DFORMAT>(desc.Format);
-    pDesc->Type   = desc.Type;
-    pDesc->Usage  = desc.Usage;
-    pDesc->Pool   = desc.Pool;
-    pDesc->Size   = desc.Size;
-    pDesc->FVF    = desc.FVF;
+    pDesc->Format = static_cast<D3DFORMAT>(desc->Format);
+    pDesc->Type   = desc->Type;
+    pDesc->Usage  = desc->Usage;
+    pDesc->Pool   = desc->Pool;
+    pDesc->Size   = desc->Size;
+    pDesc->FVF    = desc->FVF;
 
     return D3D_OK;
   }
@@ -64,8 +69,11 @@ namespace dxvk {
 
   D3D9IndexBuffer::D3D9IndexBuffer(
           D3D9DeviceEx*      pDevice,
-    const D3D9_BUFFER_DESC*  pDesc)
-    : D3D9IndexBufferBase( pDevice, pDesc ) { }
+    const D3D9_BUFFER_DESC*  pDesc,
+    const bool               Extended)
+  : D3D9IndexBufferBase(pDevice, pDesc, Extended) {
+
+  }
 
 
   HRESULT STDMETHODCALLTYPE D3D9IndexBuffer::QueryInterface(
@@ -83,8 +91,11 @@ namespace dxvk {
       return S_OK;
     }
 
-    Logger::warn("D3D9IndexBuffer::QueryInterface: Unknown interface query");
-    Logger::warn(str::format(riid));
+    if (logQueryInterfaceError(__uuidof(IDirect3DIndexBuffer9), riid)) {
+      Logger::warn("D3D9IndexBuffer::QueryInterface: Unknown interface query");
+      Logger::warn(str::format(riid));
+    }
+
     return E_NOINTERFACE;
   }
 
@@ -99,14 +110,13 @@ namespace dxvk {
     if (pDesc == nullptr)
       return D3DERR_INVALIDCALL;
 
-    D3D9_BUFFER_DESC desc;
-    m_buffer.GetDesc(&desc);
+    const D3D9_BUFFER_DESC* desc = m_buffer.Desc();
 
-    pDesc->Format = static_cast<D3DFORMAT>(desc.Format);
-    pDesc->Type   = desc.Type;
-    pDesc->Usage  = desc.Usage;
-    pDesc->Pool   = desc.Pool;
-    pDesc->Size   = desc.Size;
+    pDesc->Format = static_cast<D3DFORMAT>(desc->Format);
+    pDesc->Type   = desc->Type;
+    pDesc->Usage  = desc->Usage;
+    pDesc->Pool   = desc->Pool;
+    pDesc->Size   = desc->Size;
 
     return D3D_OK;
   }

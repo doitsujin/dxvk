@@ -111,19 +111,25 @@ namespace dxvk {
     Com<DxgiFactory>  m_factory;
     Rc<DxvkAdapter>   m_adapter;
     DxgiVkAdapter     m_interop;
-    
-    UINT              m_index;
+
+    UINT              m_index = 0u;
     UINT64            m_memReservation[2] = { 0, 0 };
 
-    std::mutex                        m_mutex;
-    std::condition_variable           m_cond;
+    DXGI_ADAPTER_DESC3 m_desc = { };
+
+    dxvk::mutex                       m_mutex;
+    dxvk::condition_variable          m_cond;
 
     DWORD                             m_eventCookie = 0;
     std::unordered_map<DWORD, HANDLE> m_eventMap;
     dxvk::thread                      m_eventThread;
 
+    D3DDestructionNotifier m_destructionNotifier;
+
+    DXGI_ADAPTER_DESC3 GetAdapterDesc() const;
+
     void runEventThread();
-    
+
   };
 
 }

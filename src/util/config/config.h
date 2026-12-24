@@ -1,6 +1,6 @@
-#include <cstdint>
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 
@@ -103,6 +103,8 @@ namespace dxvk {
      */
     static Config getUserConfig();
 
+    static std::string toLower(std::string str);
+
   private:
 
     OptionMap m_options;
@@ -124,7 +126,18 @@ namespace dxvk {
     
     static bool parseOptionValue(
       const std::string&  value,
+            float&        result);
+
+    static bool parseOptionValue(
+      const std::string&  value,
             Tristate&     result);
+
+    template<typename I, typename V>
+    static bool parseStringOption(
+            std::string   str,
+            I             begin,
+            I             end,
+            V&            value);
 
   };
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "d3d9_include.h"
+#include <d3d9.h>
 #include "d3d9_options.h"
 
 #include "../dxvk/dxvk_adapter.h"
@@ -40,6 +40,7 @@ namespace dxvk {
     X8L8V8U8 = 62,
     Q8W8V8U8 = 63,
     V16U16 = 64,
+    W11V11U10 = 65,
     A2W10V10U10 = 67,
     UYVY = MAKEFOURCC('U', 'Y', 'V', 'Y'),
     R8G8_B8G8 = MAKEFOURCC('R', 'G', 'B', 'G'),
@@ -109,16 +110,22 @@ namespace dxvk {
     // Not supported but exist
     AI44 = MAKEFOURCC('A', 'I', '4', '4'),
     IA44 = MAKEFOURCC('I', 'A', '4', '4'),
+    CENT = MAKEFOURCC('C', 'E', 'N', 'T'),
     R2VB = MAKEFOURCC('R', '2', 'V', 'B'),
     COPM = MAKEFOURCC('C', 'O', 'P', 'M'),
     SSAA = MAKEFOURCC('S', 'S', 'A', 'A'),
-    AL16 = MAKEFOURCC('A', 'L', '1', '6'),
-    R16  = MAKEFOURCC(' ', 'R', '1', '6'),
+    NVCS = MAKEFOURCC('N', 'V', 'C', 'S'),
+    NVHS = MAKEFOURCC('N', 'V', 'H', 'S'),
+    NVHU = MAKEFOURCC('N', 'V', 'H', 'U'),
 
     EXT1 = MAKEFOURCC('E', 'X', 'T', '1'),
     FXT1 = MAKEFOURCC('F', 'X', 'T', '1'),
     GXT1 = MAKEFOURCC('G', 'X', 'T', '1'),
     HXT1 = MAKEFOURCC('H', 'X', 'T', '1'),
+    AL16 = MAKEFOURCC('A', 'L', '1', '6'),
+    AR16 = MAKEFOURCC('A', 'R', '1', '6'),
+    R16  = MAKEFOURCC(' ', 'R', '1', '6'),
+    L16_FOURCC = MAKEFOURCC(' ', 'L', '1', '6'),
   };
 
   inline D3D9Format EnumerateFormat(D3DFORMAT format) {
@@ -134,6 +141,7 @@ namespace dxvk {
     D3D9ConversionFormat_L6V5U5,
     D3D9ConversionFormat_X8L8V8U8,
     D3D9ConversionFormat_A2W10V10U10,
+    D3D9ConversionFormat_W11V11U10,
     D3D9ConversionFormat_NV12,
     D3D9ConversionFormat_YV12,
     D3D9ConversionFormat_Count
@@ -141,21 +149,26 @@ namespace dxvk {
 
   struct D3D9_CONVERSION_FORMAT_INFO {
     D3D9ConversionFormat FormatType     = D3D9ConversionFormat_None;
-    uint32_t             PlaneCount     = 1;
-    VkFormat             FormatColor    = VK_FORMAT_UNDEFINED;
+    VkFormat             Format    = VK_FORMAT_UNDEFINED;
     VkFormat             FormatSrgb     = VK_FORMAT_UNDEFINED;
+  };
+
+  struct D3D9_FORMAT_BLOCK_SIZE {
+    uint8_t            Width  = 0;
+    uint8_t            Height = 0;
+    uint8_t            Depth  = 0;
   };
 
   /**
    * \brief Format mapping
-   * 
+   *
    * Maps a D3D9 format to a set of Vulkan formats.
    */
   struct D3D9_VK_FORMAT_MAPPING {
     union {
       struct {
-        VkFormat          FormatColor;                          ///< Corresponding color format
-        VkFormat          FormatSrgb;                           ///< Corresponding color format
+        VkFormat          Format;                               ///< Corresponding format
+        VkFormat          FormatSrgb;                           ///< Corresponding SRGB format
       };
       VkFormat            Formats[2];
     };
@@ -165,10 +178,14 @@ namespace dxvk {
       VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY };
     D3D9_CONVERSION_FORMAT_INFO ConversionFormatInfo = { };
 
-    bool IsValid() { return FormatColor != VK_FORMAT_UNDEFINED; }
+    bool IsValid() const { return Format != VK_FORMAT_UNDEFINED; }
   };
 
   D3D9_VK_FORMAT_MAPPING ConvertFormatUnfixed(D3D9Format Format);
+
+  D3D9_FORMAT_BLOCK_SIZE GetFormatAlignedBlockSize(D3D9Format Format);
+
+  class D3D9Adapter;
 
   /**
    * \brief Format table
@@ -182,6 +199,7 @@ namespace dxvk {
   public:
 
     D3D9VkFormatTable(
+            D3D9Adapter*     pParent,
       const Rc<DxvkAdapter>& adapter,
       const D3D9Options&     options);
 
@@ -201,23 +219,121 @@ namespace dxvk {
      *
      * \param [in] Format The D3D9 format to look up
      */
-    DxvkFormatInfo GetUnsupportedFormatInfo(
+    const DxvkFormatInfo* GetUnsupportedFormatInfo(
       D3D9Format            Format) const;
+
+    void RefreshFormatSupport(
+      const D3D9Adapter*          pParent);
 
   private:
 
     bool CheckImageFormatSupport(
       const Rc<DxvkAdapter>&      Adapter,
-      VkFormat              Format,
-      VkFormatFeatureFlags  Features) const;
+            VkFormat              Format,
+            VkFormatFeatureFlags2 Features) const;
 
-    bool m_a4r4g4b4Support;
+    bool m_isExtended;
+
     bool m_d24s8Support;
     bool m_d16s8Support;
 
     bool m_dfSupport;
     bool m_x4r4g4b4Support;
-    bool m_d32supportFinal;
+    bool m_w11v11u10Support;
+    bool m_d16lockableSupport;
+
+    bool m_d32flockableSupport;
+    bool m_d24fs8Support;
   };
+
+  inline bool IsFourCCFormat(D3D9Format format) {
+    // BINARYBUFFER is the largest non-FOURCC format
+    return format > D3D9Format::BINARYBUFFER;
+  }
+
+  inline bool IsVendorFormat(D3D9Format format) {
+    switch (format) {
+      case D3D9Format::MULTI2_ARGB8:
+      case D3D9Format::UYVY:
+      case D3D9Format::R8G8_B8G8:
+      case D3D9Format::YUY2:
+      case D3D9Format::G8R8_G8B8:
+      case D3D9Format::DXT1:
+      case D3D9Format::DXT2:
+      case D3D9Format::DXT3:
+      case D3D9Format::DXT4:
+      case D3D9Format::DXT5:
+        return false;
+      default:
+        return IsFourCCFormat(format);
+    }
+  }
+
+  inline bool IsDXTFormat(D3D9Format format) {
+    switch (format) {
+      case D3D9Format::DXT1:
+      case D3D9Format::DXT2:
+      case D3D9Format::DXT3:
+      case D3D9Format::DXT4:
+      case D3D9Format::DXT5:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  // D3D9 documentation says: IDirect3DSurface9::GetDC is valid on the following formats only:
+  // D3DFMT_R5G6B5, D3DFMT_X1R5G5B5, D3DFMT_R8G8B8, and D3DFMT_X8R8G8B8. However,
+  // the equivalent formats of D3DFMT_A1R5G5B5 and D3DFMT_A8R8G8B8 are also supported.
+  inline bool IsSurfaceGetDCCompatibleFormat(D3D9Format format) {
+    switch (format) {
+      case D3D9Format::R5G6B5:
+      case D3D9Format::X1R5G5B5:
+      case D3D9Format::A1R5G5B5:
+      case D3D9Format::R8G8B8:
+      case D3D9Format::X8R8G8B8:
+      case D3D9Format::A8R8G8B8:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  inline bool IsDepthFormat(D3D9Format format) {
+    switch (format) {
+      case D3D9Format::D16_LOCKABLE:
+      case D3D9Format::D32:
+      case D3D9Format::D15S1:
+      case D3D9Format::D24S8:
+      case D3D9Format::D24X8:
+      case D3D9Format::D24X4S4:
+      case D3D9Format::D16:
+      case D3D9Format::D32F_LOCKABLE:
+      case D3D9Format::D24FS8:
+      case D3D9Format::D32_LOCKABLE:
+      case D3D9Format::DF16:
+      case D3D9Format::DF24:
+      case D3D9Format::INTZ:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  inline bool IsDepthStencilFormat(D3D9Format format) {
+    return IsDepthFormat(format) || format == D3D9Format::S8_LOCKABLE;
+  }
+
+  inline bool IsLockableDepthStencilFormat(D3D9Format format) {
+    switch (format) {
+      case D3D9Format::S8_LOCKABLE:
+      case D3D9Format::D16_LOCKABLE:
+      case D3D9Format::D32_LOCKABLE:
+      case D3D9Format::D32F_LOCKABLE:
+        return true;
+      default:
+        return false;
+    }
+  }
 
 }

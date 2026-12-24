@@ -10,7 +10,9 @@ namespace dxvk {
           D3D11Device*                       pDevice,
           ID3D11Resource*                    pResource,
     const D3D11_UNORDERED_ACCESS_VIEW_DESC1* pDesc)
-  : m_device(pDevice), m_resource(pResource), m_desc(*pDesc) {
+  : D3D11DeviceChild<ID3D11UnorderedAccessView1>(pDevice),
+    m_resource(pResource), m_desc(*pDesc),
+    m_destructionNotifier(this) {
     ResourceAddRefPrivate(m_resource);
 
     D3D11_COMMON_RESOURCE_DESC resourceDesc;
@@ -24,105 +26,117 @@ namespace dxvk {
     if (resourceDesc.Dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
       auto buffer = static_cast<D3D11Buffer*>(pResource);
       
-      DxvkBufferViewCreateInfo viewInfo;
+      DxvkBufferViewKey viewInfo;
+      viewInfo.usage = VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
       
       if (pDesc->Buffer.Flags & D3D11_BUFFEREX_SRV_FLAG_RAW) {
-        viewInfo.format      = VK_FORMAT_R32_UINT;
-        viewInfo.rangeOffset = sizeof(uint32_t) * pDesc->Buffer.FirstElement;
-        viewInfo.rangeLength = sizeof(uint32_t) * pDesc->Buffer.NumElements;
+        viewInfo.format = VK_FORMAT_R32_UINT;
+        viewInfo.offset = sizeof(uint32_t) * pDesc->Buffer.FirstElement;
+        viewInfo.size = sizeof(uint32_t) * pDesc->Buffer.NumElements;
       } else if (pDesc->Format == DXGI_FORMAT_UNKNOWN) {
-        viewInfo.format      = VK_FORMAT_R32_UINT;
-        viewInfo.rangeOffset = buffer->Desc()->StructureByteStride * pDesc->Buffer.FirstElement;
-        viewInfo.rangeLength = buffer->Desc()->StructureByteStride * pDesc->Buffer.NumElements;
+        viewInfo.format = VK_FORMAT_R32_UINT;
+        viewInfo.offset = buffer->Desc()->StructureByteStride * pDesc->Buffer.FirstElement;
+        viewInfo.size = buffer->Desc()->StructureByteStride * pDesc->Buffer.NumElements;
       } else {
         viewInfo.format = pDevice->LookupFormat(pDesc->Format, DXGI_VK_FORMAT_MODE_COLOR).Format;
         
-        const DxvkFormatInfo* formatInfo = imageFormatInfo(viewInfo.format);
-        viewInfo.rangeOffset = formatInfo->elementSize * pDesc->Buffer.FirstElement;
-        viewInfo.rangeLength = formatInfo->elementSize * pDesc->Buffer.NumElements;
+        const DxvkFormatInfo* formatInfo = lookupFormatInfo(viewInfo.format);
+        viewInfo.offset = formatInfo->elementSize * pDesc->Buffer.FirstElement;
+        viewInfo.size = formatInfo->elementSize * pDesc->Buffer.NumElements;
       }
       
       if (pDesc->Buffer.Flags & (D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER))
-        m_counterBuffer = CreateCounterBuffer();
+        m_counterView = CreateCounterBufferView();
       
       // Populate view info struct
-      m_info.Buffer.Offset = viewInfo.rangeOffset;
-      m_info.Buffer.Length = viewInfo.rangeLength;
+      m_info.Buffer.Offset = viewInfo.offset;
+      m_info.Buffer.Length = viewInfo.size;
 
-      m_bufferView = pDevice->GetDXVKDevice()->createBufferView(
-        buffer->GetBuffer(), viewInfo);
+      m_bufferView = buffer->GetBuffer()->createView(viewInfo);
     } else {
-      const DXGI_VK_FORMAT_INFO formatInfo = pDevice->LookupFormat(
-        pDesc->Format, GetCommonTexture(pResource)->GetFormatMode());
+      auto texture = GetCommonTexture(pResource);
+      auto formatInfo = pDevice->LookupFormat(pDesc->Format, texture->GetFormatMode());
       
-      DxvkImageViewCreateInfo viewInfo;
-      viewInfo.format  = formatInfo.Format;
-      viewInfo.aspect  = formatInfo.Aspect;
-      viewInfo.swizzle = formatInfo.Swizzle;
-      viewInfo.usage   = VK_IMAGE_USAGE_STORAGE_BIT;
-      
+      DxvkImageViewKey viewInfo;
+      viewInfo.format = formatInfo.Format;
+      viewInfo.layout = VK_IMAGE_LAYOUT_GENERAL;
+      viewInfo.aspects = formatInfo.Aspect;
+      viewInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+
+      if (!util::isIdentityMapping(formatInfo.Swizzle))
+        Logger::warn(str::format("UAV format ", pDesc->Format, " has non-identity swizzle, but UAV swizzles are not supported"));
+
       switch (pDesc->ViewDimension) {
         case D3D11_UAV_DIMENSION_TEXTURE1D:
-          viewInfo.type      = VK_IMAGE_VIEW_TYPE_1D;
-          viewInfo.minLevel  = pDesc->Texture1D.MipSlice;
-          viewInfo.numLevels = 1;
-          viewInfo.minLayer  = 0;
-          viewInfo.numLayers = 1;
+          viewInfo.viewType   = VK_IMAGE_VIEW_TYPE_1D;
+          viewInfo.mipIndex   = pDesc->Texture1D.MipSlice;
+          viewInfo.mipCount   = 1;
+          viewInfo.layerIndex = 0;
+          viewInfo.layerCount = 1;
           break;
           
         case D3D11_UAV_DIMENSION_TEXTURE1DARRAY:
-          viewInfo.type      = VK_IMAGE_VIEW_TYPE_1D_ARRAY;
-          viewInfo.minLevel  = pDesc->Texture1DArray.MipSlice;
-          viewInfo.numLevels = 1;
-          viewInfo.minLayer  = pDesc->Texture1DArray.FirstArraySlice;
-          viewInfo.numLayers = pDesc->Texture1DArray.ArraySize;
+          viewInfo.viewType   = VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+          viewInfo.mipIndex   = pDesc->Texture1DArray.MipSlice;
+          viewInfo.mipCount   = 1;
+          viewInfo.layerIndex = pDesc->Texture1DArray.FirstArraySlice;
+          viewInfo.layerCount = pDesc->Texture1DArray.ArraySize;
           break;
           
         case D3D11_UAV_DIMENSION_TEXTURE2D:
-          viewInfo.type      = VK_IMAGE_VIEW_TYPE_2D;
-          viewInfo.minLevel  = pDesc->Texture2D.MipSlice;
-          viewInfo.numLevels = 1;
-          viewInfo.minLayer  = 0;
-          viewInfo.numLayers = 1;
+          viewInfo.viewType   = VK_IMAGE_VIEW_TYPE_2D;
+          viewInfo.mipIndex   = pDesc->Texture2D.MipSlice;
+          viewInfo.mipCount   = 1;
+          viewInfo.layerIndex = 0;
+          viewInfo.layerCount = 1;
           break;
           
         case D3D11_UAV_DIMENSION_TEXTURE2DARRAY:
-          viewInfo.type      = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-          viewInfo.minLevel  = pDesc->Texture2DArray.MipSlice;
-          viewInfo.numLevels = 1;
-          viewInfo.minLayer  = pDesc->Texture2DArray.FirstArraySlice;
-          viewInfo.numLayers = pDesc->Texture2DArray.ArraySize;
+          viewInfo.viewType   = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+          viewInfo.mipIndex   = pDesc->Texture2DArray.MipSlice;
+          viewInfo.mipCount   = 1;
+          viewInfo.layerIndex = pDesc->Texture2DArray.FirstArraySlice;
+          viewInfo.layerCount = pDesc->Texture2DArray.ArraySize;
           break;
           
         case D3D11_UAV_DIMENSION_TEXTURE3D:
           // FIXME we actually have to map this to a
           // 2D array view in order to support W slices
-          viewInfo.type      = VK_IMAGE_VIEW_TYPE_3D;
-          viewInfo.minLevel  = pDesc->Texture3D.MipSlice;
-          viewInfo.numLevels = 1;
-          viewInfo.minLayer  = 0;
-          viewInfo.numLayers = 1;
+          viewInfo.viewType   = VK_IMAGE_VIEW_TYPE_3D;
+          viewInfo.mipIndex   = pDesc->Texture3D.MipSlice;
+          viewInfo.mipCount   = 1;
+          viewInfo.layerIndex = 0;
+          viewInfo.layerCount = 1;
           break;
           
         default:
           throw DxvkError("D3D11: Invalid view dimension for image UAV");
       }
 
-      // Populate view info struct
-      m_info.Image.Aspects   = viewInfo.aspect;
-      m_info.Image.MinLevel  = viewInfo.minLevel;
-      m_info.Image.MinLayer  = viewInfo.minLayer;
-      m_info.Image.NumLevels = viewInfo.numLevels;
-      m_info.Image.NumLayers = viewInfo.numLayers;
+      if (texture->GetPlaneCount() > 1)
+        viewInfo.aspects = vk::getPlaneAspect(GetPlaneSlice(pDesc));
 
-      m_imageView = pDevice->GetDXVKDevice()->createImageView(
-        GetCommonTexture(pResource)->GetImage(), viewInfo);
+      // Populate view info struct
+      m_info.Image.Aspects   = viewInfo.aspects;
+      m_info.Image.MinLevel  = viewInfo.mipIndex;
+      m_info.Image.MinLayer  = viewInfo.layerIndex;
+      m_info.Image.NumLevels = viewInfo.mipCount;
+      m_info.Image.NumLayers = viewInfo.layerCount;
+
+      m_imageView = GetCommonTexture(pResource)->GetImage()->createView(viewInfo);
     }
   }
   
   
   D3D11UnorderedAccessView::~D3D11UnorderedAccessView() {
+    m_destructionNotifier.Notify();
+
     ResourceReleasePrivate(m_resource);
+    m_resource = nullptr;
+
+    m_bufferView = nullptr;
+    m_counterView = nullptr;
+    m_imageView = nullptr;
   }
   
   
@@ -140,15 +154,18 @@ namespace dxvk {
       *ppvObject = ref(this);
       return S_OK;
     }
-    
-    Logger::warn("D3D11UnorderedAccessView::QueryInterface: Unknown interface query");
-    Logger::warn(str::format(riid));
+
+    if (riid == __uuidof(ID3DDestructionNotifier)) {
+      *ppvObject = ref(&m_destructionNotifier);
+      return S_OK;
+    }
+
+    if (logQueryInterfaceError(__uuidof(ID3D11UnorderedAccessView), riid)) {
+      Logger::warn("D3D11UnorderedAccessView::QueryInterface: Unknown interface query");
+      Logger::warn(str::format(riid));
+    }
+
     return E_NOINTERFACE;
-  }
-  
-  
-  void STDMETHODCALLTYPE D3D11UnorderedAccessView::GetDevice(ID3D11Device** ppDevice) {
-    *ppDevice = m_device.ref();
   }
   
   
@@ -210,11 +227,12 @@ namespace dxvk {
         D3D11_BUFFER_DESC bufferDesc;
         static_cast<D3D11Buffer*>(pResource)->GetDesc(&bufferDesc);
         
-        if (bufferDesc.MiscFlags == D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) {
+        if (bufferDesc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) {
           pDesc->Format              = DXGI_FORMAT_UNKNOWN;
           pDesc->ViewDimension       = D3D11_UAV_DIMENSION_BUFFER;
           pDesc->Buffer.FirstElement = 0;
           pDesc->Buffer.NumElements  = bufferDesc.ByteWidth / bufferDesc.StructureByteStride;
+          pDesc->Buffer.Flags = 0;
           return S_OK;
         }
       } return E_INVALIDARG;
@@ -275,7 +293,8 @@ namespace dxvk {
   
   
   D3D11_UNORDERED_ACCESS_VIEW_DESC1 D3D11UnorderedAccessView::PromoteDesc(
-    const D3D11_UNORDERED_ACCESS_VIEW_DESC*  pDesc) {
+    const D3D11_UNORDERED_ACCESS_VIEW_DESC*  pDesc,
+          UINT                               Plane) {
     D3D11_UNORDERED_ACCESS_VIEW_DESC1 dstDesc;
     dstDesc.Format            = pDesc->Format;
     dstDesc.ViewDimension     = pDesc->ViewDimension;
@@ -298,14 +317,14 @@ namespace dxvk {
 
       case D3D11_UAV_DIMENSION_TEXTURE2D:
         dstDesc.Texture2D.MipSlice   = pDesc->Texture2D.MipSlice;
-        dstDesc.Texture2D.PlaneSlice = 0;
+        dstDesc.Texture2D.PlaneSlice = Plane;
         break;
 
       case D3D11_UAV_DIMENSION_TEXTURE2DARRAY:
         dstDesc.Texture2DArray.MipSlice        = pDesc->Texture2DArray.MipSlice;
         dstDesc.Texture2DArray.FirstArraySlice = pDesc->Texture2DArray.FirstArraySlice;
         dstDesc.Texture2DArray.ArraySize       = pDesc->Texture2DArray.ArraySize;
-        dstDesc.Texture2DArray.PlaneSlice      = 0;
+        dstDesc.Texture2DArray.PlaneSlice      = Plane;
         break;
 
       case D3D11_UAV_DIMENSION_TEXTURE3D:
@@ -394,16 +413,11 @@ namespace dxvk {
         break;
       
       case D3D11_UAV_DIMENSION_TEXTURE2D:
-        if (pDesc->Texture2D.PlaneSlice != 0)
-          return E_INVALIDARG;
         break;
 
       case D3D11_UAV_DIMENSION_TEXTURE2DARRAY:
         if (pDesc->Texture2DArray.ArraySize > numLayers - pDesc->Texture2DArray.FirstArraySlice)
           pDesc->Texture2DArray.ArraySize = numLayers - pDesc->Texture2DArray.FirstArraySlice;
-        
-        if (pDesc->Texture2DArray.PlaneSlice != 0)
-          return E_INVALIDARG;
         break;
       
       case D3D11_UAV_DIMENSION_TEXTURE3D:
@@ -419,8 +433,20 @@ namespace dxvk {
   }
 
 
-  Rc<DxvkBuffer> D3D11UnorderedAccessView::CreateCounterBuffer() {
-    Rc<DxvkDevice> device = m_device->GetDXVKDevice();
+  UINT D3D11UnorderedAccessView::GetPlaneSlice(const D3D11_UNORDERED_ACCESS_VIEW_DESC1* pDesc) {
+    switch (pDesc->ViewDimension) {
+      case D3D11_UAV_DIMENSION_TEXTURE2D:
+        return pDesc->Texture2D.PlaneSlice;
+      case D3D11_UAV_DIMENSION_TEXTURE2DARRAY:
+        return pDesc->Texture2DArray.PlaneSlice;
+      default:
+        return 0;
+    }
+  }
+
+
+  Rc<DxvkBufferView> D3D11UnorderedAccessView::CreateCounterBufferView() {
+    Rc<DxvkDevice> device = m_parent->GetDXVKDevice();
 
     DxvkBufferCreateInfo info;
     info.size   = sizeof(uint32_t);
@@ -433,7 +459,17 @@ namespace dxvk {
                 | VK_ACCESS_TRANSFER_READ_BIT
                 | VK_ACCESS_SHADER_WRITE_BIT
                 | VK_ACCESS_SHADER_READ_BIT;
-    return device->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    info.debugName = "UAV counter";
+
+    Rc<DxvkBuffer> buffer = device->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+    DxvkBufferViewKey viewInfo;
+    viewInfo.format = VK_FORMAT_UNDEFINED;
+    viewInfo.offset = 0;
+    viewInfo.size = sizeof(uint32_t);
+    viewInfo.usage = VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+
+    return buffer->createView(viewInfo);
   }
   
 }

@@ -10,27 +10,21 @@ namespace dxvk {
   
   class D3D11Device;
   
-  class D3D11RasterizerState : public D3D11DeviceChild<ID3D11RasterizerState2, NoWrapper> {
-    
+  class D3D11RasterizerState : public D3D11StateObject<ID3D11RasterizerState2, D3D11RasterizerState> {
+    using Container = D3D11StateObjectSet<D3D11RasterizerState>;
   public:
     
     using DescType = D3D11_RASTERIZER_DESC2;
     
     D3D11RasterizerState(
             D3D11Device*                    device,
-      const D3D11_RASTERIZER_DESC2&         desc);
+      const D3D11_RASTERIZER_DESC2&         desc,
+            Container*                      container);
     ~D3D11RasterizerState();
-
-    ULONG STDMETHODCALLTYPE AddRef() final;
-
-    ULONG STDMETHODCALLTYPE Release() final;
 
     HRESULT STDMETHODCALLTYPE QueryInterface(
             REFIID  riid,
             void**  ppvObject) final;
-    
-    void STDMETHODCALLTYPE GetDevice(
-            ID3D11Device **ppDevice) final;
     
     void STDMETHODCALLTYPE GetDesc(
             D3D11_RASTERIZER_DESC* pDesc) final;
@@ -41,12 +35,17 @@ namespace dxvk {
     void STDMETHODCALLTYPE GetDesc2(
             D3D11_RASTERIZER_DESC2* pDesc) final;
     
-    const D3D11_RASTERIZER_DESC2* Desc() const {
-      return &m_desc;
+    const D3D11_RASTERIZER_DESC2& Desc() const {
+      return m_desc;
     }
     
-    void BindToContext(
-      const Rc<DxvkContext>&  ctx);
+    DxvkRasterizerState GetState() const {
+      return m_state;
+    }
+
+    DxvkDepthBias GetDepthBias() const {
+      return m_depthBias;
+    }
     
     D3D10RasterizerState* GetD3D10Iface() {
       return &m_d3d10;
@@ -63,13 +62,12 @@ namespace dxvk {
     
   private:
     
-    D3D11Device* const     m_device;
     D3D11_RASTERIZER_DESC2 m_desc;
-    DxvkRasterizerState    m_state;
-    DxvkDepthBias          m_depthBias;
+    DxvkRasterizerState    m_state      = { };
+    DxvkDepthBias          m_depthBias  = { };
     D3D10RasterizerState   m_d3d10;
 
-    std::atomic<uint32_t> m_refCount = { 0u };
+    D3DDestructionNotifier m_destructionNotifier;
     
   };
   

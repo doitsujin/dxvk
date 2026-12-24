@@ -9,7 +9,11 @@
 
 #include "../d3d11/d3d11_interfaces.h"
 
-#include "../spirv/spirv_module.h"
+#include "../util/util_time.h"
+
+#include "../wsi/wsi_window.h"
+#include "../wsi/wsi_monitor.h"
+#include "../util/util_hotpatch.h"
 
 namespace dxvk {
   
@@ -22,11 +26,12 @@ namespace dxvk {
   public:
     
     DxgiSwapChain(
-            IDXGIFactory*               pFactory,
+            DxgiFactory*                pFactory,
             IDXGIVkSwapChain*           pPresenter,
             HWND                        hWnd,
       const DXGI_SWAP_CHAIN_DESC1*      pDesc,
-      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*  pFullscreenDesc);
+      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*  pFullscreenDesc,
+            IUnknown*                   pDevice);
     
     ~DxgiSwapChain();
     
@@ -89,15 +94,18 @@ namespace dxvk {
     
     BOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() final;
 
+    DXVK_HOTPATCHABLE
     HRESULT STDMETHODCALLTYPE Present(
             UINT                      SyncInterval,
             UINT                      Flags) final;
     
+    DXVK_HOTPATCHABLE
     HRESULT STDMETHODCALLTYPE Present1(
             UINT                      SyncInterval,
             UINT                      PresentFlags,
       const DXGI_PRESENT_PARAMETERS*  pPresentParameters) final;
 
+    DXVK_HOTPATCHABLE
     HRESULT STDMETHODCALLTYPE ResizeBuffers(
             UINT                      BufferCount,
             UINT                      Width,
@@ -105,6 +113,7 @@ namespace dxvk {
             DXGI_FORMAT               NewFormat,
             UINT                      SwapChainFlags) final;
     
+    DXVK_HOTPATCHABLE
     HRESULT STDMETHODCALLTYPE ResizeBuffers1(
             UINT                      BufferCount,
             UINT                      Width,
@@ -114,9 +123,11 @@ namespace dxvk {
       const UINT*                     pCreationNodeMask,
             IUnknown* const*          ppPresentQueue) final;
 
+    DXVK_HOTPATCHABLE
     HRESULT STDMETHODCALLTYPE ResizeTarget(
       const DXGI_MODE_DESC*           pNewTargetParameters) final;
     
+    DXVK_HOTPATCHABLE
     HRESULT STDMETHODCALLTYPE SetFullscreenState(
             BOOL                      Fullscreen,
             IDXGIOutput*              pTarget) final;
@@ -167,38 +178,54 @@ namespace dxvk {
     
   private:
     
-    struct WindowState {
-      LONG style   = 0;
-      LONG exstyle = 0;
-      RECT rect    = { 0, 0, 0, 0 };
-    };
-    
-    std::recursive_mutex            m_lockWindow;
-    std::mutex                      m_lockBuffer;
+    dxvk::recursive_mutex           m_lockWindow;
+    dxvk::mutex                     m_lockBuffer;
 
-    Com<IDXGIFactory>               m_factory;
+    Com<DxgiFactory>                m_factory;
     Com<IDXGIAdapter>               m_adapter;
-    Com<IDXGIOutput>                m_target;
+    Com<IDXGIOutput1>               m_target;
     Com<IDXGIVkMonitorInfo>         m_monitorInfo;
     
     HWND                            m_window;
     DXGI_SWAP_CHAIN_DESC1           m_desc;
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC m_descFs;
-    DXGI_FRAME_STATISTICS           m_stats;
-    
+    UINT                            m_presentId;
+    bool                            m_ModeChangeInProgress = false;
+
     Com<IDXGIVkSwapChain>           m_presenter;
+    Com<IDXGIVkSwapChain1>          m_presenter1;
+    Com<IDXGIVkSwapChain2>          m_presenter2;
+    Com<IDXGIVkSwapChain3>          m_presenter3;
     
     HMONITOR                        m_monitor;
-    WindowState                     m_windowState;
+    bool                            m_monitorHasOutput = true;
+    bool                            m_frameStatisticsDisjoint = true;
+    wsi::DxvkWindowState            m_windowState;
+
+    double                          m_frameRateOption = 0.0;
+    double                          m_frameRateRefresh = 0.0;
+    double                          m_frameRateLimit = 0.0;
+    uint32_t                        m_frameRateSyncInterval = 0u;
+    bool                            m_is_d3d12;
+
+    DXGI_COLOR_SPACE_TYPE           m_colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    DXGI_MODE_ROTATION              m_rotation = DXGI_MODE_ROTATION_IDENTITY;
+    DXGI_RGBA                       m_backgroundColor = {};
+
+    VkExtent2D                      m_sourceSize = {};
+
+    uint32_t                        m_globalHDRStateSerial = 0;
+
+    D3DDestructionNotifier          m_destructionNotifier;
     
     HRESULT EnterFullscreenMode(
-            IDXGIOutput             *pTarget);
+            IDXGIOutput1            *pTarget);
     
     HRESULT LeaveFullscreenMode();
     
     HRESULT ChangeDisplayMode(
-            IDXGIOutput*            pOutput,
-      const DXGI_MODE_DESC*         pDisplayMode);
+            IDXGIOutput1*           pOutput,
+      const DXGI_MODE_DESC1*        pDisplayMode);
     
     HRESULT RestoreDisplayMode(
             HMONITOR                hMonitor);
@@ -209,14 +236,35 @@ namespace dxvk {
     
     HRESULT GetOutputFromMonitor(
             HMONITOR                Monitor,
-            IDXGIOutput**           ppOutput);
+            IDXGIOutput1**          ppOutput);
     
     HRESULT AcquireMonitorData(
             HMONITOR                hMonitor,
             DXGI_VK_MONITOR_DATA**  ppData);
     
     void ReleaseMonitorData();
-    
+
+    void UpdateGlobalHDRState();
+
+    bool ValidateColorSpaceSupport(
+            DXGI_FORMAT             Format,
+            DXGI_COLOR_SPACE_TYPE   ColorSpace);
+
+    HRESULT UpdateSourceSize(
+            UINT                    Width,
+            UINT                    Height);
+
+    HRESULT UpdateColorSpace(
+            DXGI_FORMAT             Format,
+            DXGI_COLOR_SPACE_TYPE   ColorSpace);
+
+    void UpdateTargetFrameRate(
+            UINT                    SyncInterval);
+
+    HRESULT STDMETHODCALLTYPE PresentBase(
+            UINT                      SyncInterval,
+            UINT                      PresentFlags,
+      const DXGI_PRESENT_PARAMETERS*  pPresentParameters);
   };
   
 }

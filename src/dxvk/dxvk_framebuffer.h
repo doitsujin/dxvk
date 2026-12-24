@@ -1,6 +1,9 @@
 #pragma once
 
+#include "dxvk_buffer.h"
 #include "dxvk_image.h"
+#include "dxvk_graphics_state.h"
+#include "dxvk_pipelayout.h"
 #include "dxvk_renderpass.h"
 
 namespace dxvk {
@@ -17,17 +20,17 @@ namespace dxvk {
     uint32_t height;
     uint32_t layers;
   };
-  
+
   
   /**
    * \brief Framebuffer attachment
-   * 
-   * Stores an attachment, as well as the image layout
-   * that will be used for rendering to the attachment.
    */
   struct DxvkAttachment {
-    Rc<DxvkImageView> view    = nullptr;
-    VkImageLayout     layout  = VK_IMAGE_LAYOUT_UNDEFINED;
+    Rc<DxvkImageView> view = nullptr;
+    Rc<DxvkBufferView> shadow = nullptr;
+
+    bool operator == (const DxvkAttachment& other) const { return view == other.view && shadow == other.shadow; }
+    bool operator != (const DxvkAttachment& other) const { return view != other.view || shadow != other.shadow; }
   };
   
   
@@ -40,36 +43,62 @@ namespace dxvk {
   struct DxvkRenderTargets {
     DxvkAttachment depth;
     DxvkAttachment color[MaxNumRenderTargets];
+
+    bool operator == (const DxvkRenderTargets& other) const {
+      bool eq = depth == other.depth;
+
+      for (uint32_t i = 0; i < MaxNumRenderTargets && eq; i++)
+        eq = color[i] == other.color[i];
+
+      return eq;
+    }
+
+    bool operator != (const DxvkRenderTargets& other) const {
+      return !(this->operator == (other));
+    }
   };
-  
-  
+
+
   /**
-   * \brief Framebuffer
-   * 
-   * A framebuffer either stores a set of image views
-   * that will be used as render targets, or in case
-   * no render targets are attached, fixed dimensions.
+   * \brief Rendering info
    */
-  class DxvkFramebuffer : public DxvkResource {
-    
+  struct DxvkRenderingInfo {
+    std::array<VkRenderingAttachmentFlagsInfoKHR, MaxNumRenderTargets> colorAttachmentFlags = { };
+    std::array<VkAttachmentFeedbackLoopInfoEXT, MaxNumRenderTargets> colorFeedbackLoop = { };
+    std::array<VkRenderingAttachmentInfo, MaxNumRenderTargets> color = { };
+    VkAttachmentFeedbackLoopInfoEXT depthStencilFeedbackLoop = { };
+    VkRenderingAttachmentInfo depth = { };
+    VkRenderingAttachmentInfo stencil = { };
+    VkRenderingInfo rendering = { };
+  };
+
+
+  /**
+   * \brief Framebuffer info
+   *
+   * Stores metadata about the current framebuffer,
+   * without actually creating a framebuffer object.
+   */
+  class DxvkFramebufferInfo {
+
   public:
-    
-    DxvkFramebuffer(
-      const Rc<vk::DeviceFn>&       vkd,
-            DxvkRenderPass*         renderPass,
+
+    DxvkFramebufferInfo();
+
+    DxvkFramebufferInfo(
       const DxvkRenderTargets&      renderTargets,
       const DxvkFramebufferSize&    defaultSize);
-    
-    ~DxvkFramebuffer();
-    
+
+    ~DxvkFramebufferInfo();
+
     /**
-     * \brief Framebuffer handle
-     * \returns Framebuffer handle
+     * \brief Retrieves all attachments
+     * \returns Render targets
      */
-    VkFramebuffer handle() const {
-      return m_handle;
+    const DxvkRenderTargets& attachments() const {
+      return m_renderTargets;
     }
-    
+
     /**
      * \brief Framebuffer size
      * \returns Framebuffer size
@@ -77,53 +106,19 @@ namespace dxvk {
     DxvkFramebufferSize size() const {
       return m_renderSize;
     }
-    
+
     /**
      * \brief Framebuffer sample count
-     * 
+     *
      * Returns the sample count of the color
      * and depth-stencil attachments, or 0 if
      * there are no attachments.
      * \returns Sample count
      */
     VkSampleCountFlags getSampleCount() const {
-      return m_attachmentCount != 0
-        ? m_renderPass->getSampleCount()
-        : 0;
+      return m_sampleCount;
     }
-    
-    /**
-     * \brief Retrieves default render pass handle
-     * 
-     * Retrieves the render pass handle that was used
-     * to create the Vulkan framebuffer object with,
-     * and that should be used to create pipelines.
-     * \returns The default render pass handle
-     */
-    VkRenderPass getDefaultRenderPassHandle() const {
-      return m_renderPass->getDefaultHandle();
-    }
-    
-    /**
-     * \brief Retrieves render pass handle
-     * 
-     * Retrieves a render pass handle that can
-     * be used to begin a render pass instance.
-     * \param [in] ops Render pass ops
-     * \returns The render pass handle
-     */
-    VkRenderPass getRenderPassHandle(const DxvkRenderPassOps& ops) const {
-      return m_renderPass->getHandle(ops);
-    }
-    
-    /**
-     * \brief Retrieves render pass
-     * \returns Render pass reference
-     */
-    DxvkRenderPass* getRenderPass() const {
-      return m_renderPass;
-    }
-    
+
     /**
      * \brief Depth-stencil target
      * \returns Depth-stencil target
@@ -131,17 +126,41 @@ namespace dxvk {
     const DxvkAttachment& getDepthTarget() const {
       return m_renderTargets.depth;
     }
-    
+
+    /**
+     * \brief Queries depth-stencil format
+     *
+     * \param [in] id Target Index
+     * \returns The depth-stencil format
+     */
+    VkFormat getDepthFormat() const {
+      return getDepthTarget().view
+        ? getDepthTarget().view->info().format
+        : VK_FORMAT_UNDEFINED;
+    }
+
     /**
      * \brief Color target
-     * 
+     *
      * \param [in] id Target Index
      * \returns The color target
      */
     const DxvkAttachment& getColorTarget(uint32_t id) const {
       return m_renderTargets.color[id];
     }
-    
+
+    /**
+     * \brief Queries color format
+     *
+     * \param [in] id Target Index
+     * \returns The color target format
+     */
+    VkFormat getColorFormat(uint32_t id) const {
+      return getColorTarget(id).view
+        ? getColorTarget(id).view->info().format
+        : VK_FORMAT_UNDEFINED;
+    }
+
     /**
      * \brief Number of framebuffer attachment
      * \returns Total attachment count
@@ -149,35 +168,35 @@ namespace dxvk {
     uint32_t numAttachments() const {
       return m_attachmentCount;
     }
-    
+
+    /**
+     * \brief Queries color attachment index of a given attachment
+     * \returns The index, or -1 if the given attachment is the depth attachment
+     */
+    int32_t getColorAttachmentIndex(uint32_t id) const {
+      return m_attachments[id];
+    }
+
     /**
      * \brief Retrieves attachment by index
-     * 
+     *
      * \param [in] id Framebuffer attachment ID
      * \returns The framebuffer attachment
      */
     const DxvkAttachment& getAttachment(uint32_t id) const {
-      return *m_attachments[id];
+      int32_t idx = getColorAttachmentIndex(id);
+      return idx < 0 ? m_renderTargets.depth : m_renderTargets.color[idx];
     }
-    
+
     /**
      * \brief Finds attachment index by view
-     * 
+     *
      * Color attachments start at 0
      * \param [in] view Image view
      * \returns Attachment index
      */
     int32_t findAttachment(const Rc<DxvkImageView>& view) const;
-    
-    /**
-     * \brief Checks whether the framebuffer's targets match
-     * 
-     * \param [in] renderTargets Render targets to check
-     * \returns \c true if the render targets are the same
-     *          as the ones used for this framebuffer object.
-     */
-    bool hasTargets(const DxvkRenderTargets& renderTargets);
-    
+
     /**
      * \brief Checks whether view and framebuffer sizes match
      *
@@ -189,36 +208,121 @@ namespace dxvk {
      *          the framebuffer.
      */
     bool isFullSize(const Rc<DxvkImageView>& view) const;
-    
+
     /**
-     * \brief Generatess render pass format
-     * 
-     * This render pass format can be used to
-     * look up a compatible render pass.
-     * \param [in] renderTargets Render targets
-     * \returns The render pass format
+     * \brief Checks whether an attachment is writable
+     *
+     * Needed for certain clear optimizations.
+     * \param [in] attachmentIndex Attachment to check
+     * \param [in] aspects Aspect mask to check
+     * \returns \c true if all aspects can be written for the given attachment
      */
-    static DxvkRenderPassFormat getRenderPassFormat(
-      const DxvkRenderTargets&  renderTargets);
-    
+    bool isWritable(uint32_t attachmentIndex, VkImageAspectFlags aspects) const;
+
+    /**
+     * \brief Generates render target state
+     * \returns Render target state info
+     */
+    DxvkRtInfo getRtInfo() const;
+
   private:
-    
-    const Rc<vk::DeviceFn>    m_vkd;
-          DxvkRenderPass*     m_renderPass;
-    const DxvkRenderTargets   m_renderTargets;
-    const DxvkFramebufferSize m_renderSize;
-    
-    uint32_t                                                   m_attachmentCount = 0;
-    std::array<const DxvkAttachment*, MaxNumRenderTargets + 1> m_attachments;
-    
-    VkFramebuffer m_handle = VK_NULL_HANDLE;
-    
+
+    DxvkRenderTargets   m_renderTargets;
+    DxvkFramebufferSize m_renderSize  = { 0u, 0u, 0u };
+    VkSampleCountFlags  m_sampleCount = 0;
+
+    uint32_t                                     m_attachmentCount = 0;
+    std::array<int32_t, MaxNumRenderTargets + 1> m_attachments;
+
     DxvkFramebufferSize computeRenderSize(
       const DxvkFramebufferSize& defaultSize) const;
-    
+
     DxvkFramebufferSize computeRenderTargetSize(
       const Rc<DxvkImageView>& renderTarget) const;
-    
+
+  };
+
+
+  /**
+   * \brief Attachment mask
+   *
+   * Convenience class to track attachment access.
+   */
+  class DxvkAttachmentMask {
+    constexpr static uint32_t ColorRead     = 1u << 0;
+    constexpr static uint32_t ColorWrite    = 1u << 8;
+    constexpr static uint32_t DepthRead     = 1u << 16;
+    constexpr static uint32_t DepthWrite    = 1u << 17;
+    constexpr static uint32_t StencilRead   = 1u << 18;
+    constexpr static uint32_t StencilWrite  = 1u << 19;
+  public:
+
+    DxvkAttachmentMask() = default;
+
+    DxvkAccess getColorAccess(uint32_t index) const {
+      return getAccess(ColorRead << index, ColorWrite << index);
+    }
+
+    DxvkAccess getDepthAccess() const {
+      return getAccess(DepthRead, DepthWrite);
+    }
+
+    DxvkAccess getStencilAccess() const {
+      return getAccess(StencilRead, StencilWrite);
+    }
+
+    void trackColorRead(uint32_t index) {
+      m_mask |= ColorRead << index;
+    }
+
+    void trackColorWrite(uint32_t index) {
+      m_mask |= ColorWrite << index;
+    }
+
+    void trackDepthRead() {
+      m_mask |= DepthRead;
+    }
+
+    void trackDepthWrite() {
+      m_mask |= DepthWrite;
+    }
+
+    void trackStencilRead() {
+      m_mask |= StencilRead;
+    }
+
+    void trackStencilWrite() {
+      m_mask |= StencilWrite;
+    }
+
+    void unifyDepthStencilAccess() {
+      if (m_mask & (DepthRead | StencilRead))
+        m_mask |= DepthRead | StencilRead;
+      if (m_mask & (DepthWrite | StencilWrite))
+        m_mask |= DepthWrite | StencilWrite;
+    }
+
+    void merge(const DxvkAttachmentMask& other) {
+      m_mask |= other.m_mask;
+    }
+
+    void clear() {
+      m_mask = 0u;
+    }
+
+  private:
+
+    uint32_t m_mask = 0u;
+
+    DxvkAccess getAccess(uint32_t readBit, uint32_t writeBit) const {
+      if (m_mask & writeBit)
+        return DxvkAccess::Write;
+      else if (m_mask & readBit)
+        return DxvkAccess::Read;
+      else
+        return DxvkAccess::None;
+    }
+
   };
   
 }

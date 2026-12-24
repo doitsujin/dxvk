@@ -1,3 +1,4 @@
+#include "dxvk_barrier.h"
 #include "dxvk_buffer.h"
 #include "dxvk_device.h"
 
@@ -8,231 +9,184 @@ namespace dxvk {
   DxvkBuffer::DxvkBuffer(
           DxvkDevice*           device,
     const DxvkBufferCreateInfo& createInfo,
-          DxvkMemoryAllocator&  memAlloc,
+          DxvkMemoryAllocator&  allocator,
           VkMemoryPropertyFlags memFlags)
-  : m_device        (device),
+  : DxvkPagedResource(allocator),
+    m_vkd           (device->vkd()),
+    m_properties    (memFlags),
+    m_shaderStages  (util::shaderStages(createInfo.stages)),
+    m_sharingMode   (device->getSharingMode()),
+    m_info          (createInfo) {
+    m_allocator->registerResource(this);
+
+    // Assign debug name to buffer
+    if (device->debugFlags().test(DxvkDebugFlag::Capture)) {
+      m_debugName = createDebugName(createInfo.debugName);
+      m_info.debugName = m_debugName.c_str();
+    } else {
+      m_info.debugName = nullptr;
+    }
+
+    // Unconditionally enable BDA usage
+    m_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+
+    // Create and assign actual buffer resource
+    assignStorage(allocateStorage());
+  }
+
+
+  DxvkBuffer::DxvkBuffer(
+          DxvkDevice*           device,
+    const DxvkBufferCreateInfo& createInfo,
+    const DxvkBufferImportInfo& importInfo,
+          DxvkMemoryAllocator&  allocator,
+          VkMemoryPropertyFlags memFlags)
+  : DxvkPagedResource(allocator),
+    m_vkd           (device->vkd()),
+    m_properties    (memFlags),
+    m_shaderStages  (util::shaderStages(createInfo.stages)),
+    m_sharingMode   (device->getSharingMode()),
     m_info          (createInfo),
-    m_memAlloc      (&memAlloc),
-    m_memFlags      (memFlags) {
-    // Align slices so that we don't violate any alignment
-    // requirements imposed by the Vulkan device/driver
-    VkDeviceSize sliceAlignment = computeSliceAlignment();
-    m_physSliceLength = createInfo.size;
-    m_physSliceStride = align(createInfo.size, sliceAlignment);
-    m_physSliceCount  = std::max<VkDeviceSize>(1, 256 / m_physSliceStride);
+    m_stableAddress (true) {
+    m_allocator->registerResource(this);
 
-    // Limit size of multi-slice buffers to reduce fragmentation
-    constexpr VkDeviceSize MaxBufferSize = 4 << 20;
+    DxvkAllocationInfo allocationInfo = { };
+    allocationInfo.resourceCookie = cookie();
 
-    m_physSliceMaxCount = MaxBufferSize >= m_physSliceStride
-      ? MaxBufferSize / m_physSliceStride
-      : 1;
+    VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    info.flags = m_info.flags;
+    info.usage = m_info.usage;
+    info.size = m_info.size;
+    m_sharingMode.fill(info);
 
-    // Allocate the initial set of buffer slices
-    m_buffer = allocBuffer(m_physSliceCount);
-
-    DxvkBufferSliceHandle slice;
-    slice.handle = m_buffer.buffer;
-    slice.offset = 0;
-    slice.length = m_physSliceLength;
-    slice.mapPtr = m_buffer.memory.mapPtr(0);
-
-    m_physSlice = slice;
-    m_lazyAlloc = m_physSliceCount > 1;
+    assignStorage(allocator.importBufferResource(info, allocationInfo, importInfo));
   }
 
 
   DxvkBuffer::~DxvkBuffer() {
-    auto vkd = m_device->vkd();
-
-    for (const auto& buffer : m_buffers)
-      vkd->vkDestroyBuffer(vkd->device(), buffer.buffer, nullptr);
-    vkd->vkDestroyBuffer(vkd->device(), m_buffer.buffer, nullptr);
-  }
-  
-  
-  DxvkBufferHandle DxvkBuffer::allocBuffer(VkDeviceSize sliceCount) const {
-    auto vkd = m_device->vkd();
-
-    VkBufferCreateInfo info;
-    info.sType                 = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    info.pNext                 = nullptr;
-    info.flags                 = 0;
-    info.size                  = m_physSliceStride * sliceCount;
-    info.usage                 = m_info.usage;
-    info.sharingMode           = VK_SHARING_MODE_EXCLUSIVE;
-    info.queueFamilyIndexCount = 0;
-    info.pQueueFamilyIndices   = nullptr;
-    
-    DxvkBufferHandle handle;
-
-    if (vkd->vkCreateBuffer(vkd->device(),
-          &info, nullptr, &handle.buffer) != VK_SUCCESS) {
-      throw DxvkError(str::format(
-        "DxvkBuffer: Failed to create buffer:"
-        "\n  size:  ", info.size,
-        "\n  usage: ", info.usage));
-    }
-    
-    VkMemoryDedicatedRequirements dedicatedRequirements;
-    dedicatedRequirements.sType                       = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
-    dedicatedRequirements.pNext                       = VK_NULL_HANDLE;
-    dedicatedRequirements.prefersDedicatedAllocation  = VK_FALSE;
-    dedicatedRequirements.requiresDedicatedAllocation = VK_FALSE;
-    
-    VkMemoryRequirements2 memReq;
-    memReq.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
-    memReq.pNext = &dedicatedRequirements;
-    
-    VkBufferMemoryRequirementsInfo2 memReqInfo;
-    memReqInfo.sType  = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
-    memReqInfo.buffer = handle.buffer;
-    memReqInfo.pNext  = VK_NULL_HANDLE;
-    
-    VkMemoryDedicatedAllocateInfo dedMemoryAllocInfo;
-    dedMemoryAllocInfo.sType  = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
-    dedMemoryAllocInfo.pNext  = VK_NULL_HANDLE;
-    dedMemoryAllocInfo.buffer = handle.buffer;
-    dedMemoryAllocInfo.image  = VK_NULL_HANDLE;
-
-    vkd->vkGetBufferMemoryRequirements2(
-       vkd->device(), &memReqInfo, &memReq);
-
-    // Use high memory priority for GPU-writable resources
-    bool isGpuWritable = (m_info.usage & (
-      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-      VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT)) != 0;
-    
-    float priority = isGpuWritable ? 1.0f : 0.5f;
-    
-    // Ask driver whether we should be using a dedicated allocation
-    handle.memory = m_memAlloc->alloc(&memReq.memoryRequirements,
-      dedicatedRequirements, dedMemoryAllocInfo, m_memFlags, priority);
-    
-    if (vkd->vkBindBufferMemory(vkd->device(), handle.buffer,
-        handle.memory.memory(), handle.memory.offset()) != VK_SUCCESS)
-      throw DxvkError("DxvkBuffer: Failed to bind device memory");
-    
-    return handle;
+    m_allocator->unregisterResource(this);
   }
 
 
-  VkDeviceSize DxvkBuffer::computeSliceAlignment() const {
-    const auto& devInfo = m_device->properties().core.properties;
+  Rc<DxvkResourceAllocation> DxvkBuffer::assignStorage(Rc<DxvkResourceAllocation>&& slice) {
+    Rc<DxvkResourceAllocation> old = std::move(m_storage);
 
-    VkDeviceSize result = sizeof(uint32_t);
+    m_storage = std::move(slice);
 
-    if (m_info.usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
-      result = std::max(result, devInfo.limits.minUniformBufferOffsetAlignment);
+    if (likely(m_storage != old)) {
+      m_storage->assignResource(cookie());
 
-    if (m_info.usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
-      result = std::max(result, devInfo.limits.minStorageBufferOffsetAlignment);
-
-    if (m_info.usage & (VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT)) {
-      result = std::max(result, devInfo.limits.minTexelBufferOffsetAlignment);
-      result = std::max(result, VkDeviceSize(16));
+      if (likely(old))
+        old->assignResource(0u);
     }
 
-    if (m_info.usage & (VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)
-     && m_info.size > (devInfo.limits.optimalBufferCopyOffsetAlignment / 2))
-      result = std::max(result, devInfo.limits.optimalBufferCopyOffsetAlignment);
+    m_bufferInfo = m_storage->getBufferInfo();
 
-    // For some reason, Warhammer Chaosbane breaks otherwise
-    if (m_info.usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT))
-      result = std::max(result, VkDeviceSize(256));
+    if (unlikely(m_info.debugName))
+      updateDebugName();
 
-    if (m_memFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
-      result = std::max(result, devInfo.limits.nonCoherentAtomSize);
-      result = std::max(result, VkDeviceSize(64));
+    // If this is a device-local buffer, update residency
+    if (!(m_properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+      bool isFallback = m_storage->flags().test(DxvkAllocationFlag::Fallback);
+
+      updateResidencyStatus(isFallback
+        ? DxvkResourceResidency::Evicted
+        : DxvkResourceResidency::Resident);
     }
 
-    return result;
+    // Implicitly invalidate views
+    m_version += 1u;
+    return old;
   }
 
 
-
-  
-  DxvkBufferView::DxvkBufferView(
-    const Rc<vk::DeviceFn>&         vkd,
-    const Rc<DxvkBuffer>&           buffer,
-    const DxvkBufferViewCreateInfo& info)
-  : m_vkd(vkd), m_info(info), m_buffer(buffer),
-    m_bufferSlice (getSliceHandle()),
-    m_bufferView  (createBufferView(m_bufferSlice)) {
-    
+  bool DxvkBuffer::canRelocate() const {
+    return !m_bufferInfo.mapPtr && !m_stableAddress
+        && !(m_info.flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT);
   }
-  
-  
-  DxvkBufferView::~DxvkBufferView() {
-    if (m_views.empty()) {
-      m_vkd->vkDestroyBufferView(
-        m_vkd->device(), m_bufferView, nullptr);
-    } else {
-      for (const auto& pair : m_views) {
-        m_vkd->vkDestroyBufferView(
-          m_vkd->device(), pair.second, nullptr);
-      }
+
+
+  Rc<DxvkBufferView> DxvkBuffer::createView(
+    const DxvkBufferViewKey& info) {
+    std::unique_lock lock(m_viewMutex);
+
+    auto entry = m_views.emplace(std::piecewise_construct,
+      std::make_tuple(info), std::make_tuple(this, info));
+
+    return &entry.first->second;
+  }
+
+
+  DxvkSparsePageTable* DxvkBuffer::getSparsePageTable() {
+    return m_storage->getSparsePageTable();
+  }
+
+
+  Rc<DxvkResourceAllocation> DxvkBuffer::relocateStorage(
+          DxvkAllocationModes         mode) {
+    // The resource may become non-relocatable even after we allocate new
+    // backing storage, but if it already is then don't waste memory.
+    if (!canRelocate())
+      return nullptr;
+
+    DxvkAllocationInfo allocationInfo = { };
+    allocationInfo.resourceCookie = cookie();
+    allocationInfo.properties = m_properties;
+    allocationInfo.mode = mode;
+
+    VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    info.flags = m_info.flags;
+    info.usage = m_info.usage;
+    info.size = m_info.size;
+    m_sharingMode.fill(info);
+
+    return m_allocator->createBufferResource(info, allocationInfo, nullptr);
+  }
+
+
+  void DxvkBuffer::setDebugName(const char* name) {
+    if (likely(!m_info.debugName))
+      return;
+
+    m_debugName = createDebugName(name);
+    m_info.debugName = m_debugName.c_str();
+
+    updateDebugName();
+  }
+
+
+  void DxvkBuffer::updateDebugName() {
+    if (m_storage->flags().test(DxvkAllocationFlag::OwnsBuffer)) {
+      VkDebugUtilsObjectNameInfoEXT nameInfo = { VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT };
+      nameInfo.objectType = VK_OBJECT_TYPE_BUFFER;
+      nameInfo.objectHandle = vk::getObjectHandle(m_bufferInfo.buffer);
+      nameInfo.pObjectName = m_info.debugName;
+
+      m_vkd->vkSetDebugUtilsObjectNameEXT(m_vkd->device(), &nameInfo);
     }
   }
-  
-  
-  VkBufferView DxvkBufferView::createBufferView(
-    const DxvkBufferSliceHandle& slice) {
-    VkBufferViewCreateInfo viewInfo;
-    viewInfo.sType  = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO;
-    viewInfo.pNext  = nullptr;
-    viewInfo.flags  = 0;
-    viewInfo.buffer = slice.handle;
-    viewInfo.format = m_info.format;
-    viewInfo.offset = slice.offset;
-    viewInfo.range  = slice.length;
-    
-    VkBufferView result = VK_NULL_HANDLE;
 
-    if (m_vkd->vkCreateBufferView(m_vkd->device(),
-          &viewInfo, nullptr, &result) != VK_SUCCESS) {
-      throw DxvkError(str::format(
-        "DxvkBufferView: Failed to create buffer view:",
-        "\n  Offset: ", viewInfo.offset,
-        "\n  Range:  ", viewInfo.range,
-        "\n  Format: ", viewInfo.format));
+
+  std::string DxvkBuffer::createDebugName(const char* name) const {
+    return str::format(vk::isValidDebugName(name) ? name : "Buffer", " (", cookie(), ")");
+  }
+
+
+
+
+  void DxvkBufferView::updateViews() {
+    if (likely(m_key.format))
+      m_formatted = m_buffer->m_storage->createBufferView(m_key);
+
+    if (likely(m_buffer->info().usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+      DxvkBufferViewKey rawKey = m_key;
+      rawKey.format = VK_FORMAT_UNDEFINED;
+      rawKey.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+
+      m_raw = m_buffer->m_storage->createBufferView(rawKey);
     }
 
-    return result;
+    m_version = m_buffer->m_version;
   }
 
-
-  void DxvkBufferView::updateBufferView(
-    const DxvkBufferSliceHandle& slice) {
-    if (m_views.empty())
-      m_views.insert({ m_bufferSlice, m_bufferView });
-    
-    m_bufferSlice = slice;
-    
-    auto entry = m_views.find(slice);
-    if (entry != m_views.end()) {
-      m_bufferView = entry->second;
-    } else {
-      m_bufferView = createBufferView(m_bufferSlice);
-      m_views.insert({ m_bufferSlice, m_bufferView });
-    }
-  }
-  
-  
-  DxvkBufferTracker:: DxvkBufferTracker() { }
-  DxvkBufferTracker::~DxvkBufferTracker() { }
-  
-  
-  void DxvkBufferTracker::reset() {
-    std::sort(m_entries.begin(), m_entries.end(),
-      [] (const Entry& a, const Entry& b) {
-        return a.slice.handle < b.slice.handle;
-      });
-
-    for (const auto& e : m_entries)
-      e.buffer->freeSlice(e.slice);
-      
-    m_entries.clear();
-  }
-  
 }

@@ -5,44 +5,46 @@
 #include "dxvk_compute.h"
 #include "dxvk_constant_state.h"
 #include "dxvk_context.h"
-#include "dxvk_extensions.h"
+#include "dxvk_fence.h"
 #include "dxvk_framebuffer.h"
+#include "dxvk_hang.h"
 #include "dxvk_image.h"
 #include "dxvk_instance.h"
 #include "dxvk_memory.h"
 #include "dxvk_meta_clear.h"
 #include "dxvk_objects.h"
 #include "dxvk_options.h"
-#include "dxvk_pipecache.h"
 #include "dxvk_pipemanager.h"
+#include "dxvk_presenter.h"
 #include "dxvk_queue.h"
 #include "dxvk_recycler.h"
 #include "dxvk_renderpass.h"
 #include "dxvk_sampler.h"
 #include "dxvk_shader.h"
+#include "dxvk_sparse.h"
 #include "dxvk_stats.h"
 #include "dxvk_unbound.h"
-
-#include "../vulkan/vulkan_presenter.h"
 
 namespace dxvk {
   
   class DxvkInstance;
+  class DxvkShaderCache;
 
-  /**
-   * \brief Device options
-   */
-  struct DxvkDeviceOptions {
-    uint32_t maxNumDynamicUniformBuffers = 0;
-    uint32_t maxNumDynamicStorageBuffers = 0;
-  };
+  class DxvkIrShader;
+  class DxvkIrShaderConverter;
+  struct DxvkIrShaderCreateInfo;
 
   /**
    * \brief Device performance hints
    */
   struct DxvkDevicePerfHints {
-    VkBool32 preferFbDepthStencilCopy : 1;
-    VkBool32 preferFbResolve          : 1;
+    VkBool32 preferFbDepthStencilCopy   : 1;
+    VkBool32 renderPassClearFormatBug   : 1;
+    VkBool32 renderPassResolveFormatBug : 1;
+    VkBool32 preferRenderPassOps        : 1;
+    VkBool32 preferComputeMipGen        : 1;
+    VkBool32 preferDescriptorByteOffsets: 1;
+    VkBool32 preferCachedMemory         : 1;
   };
   
   /**
@@ -52,9 +54,11 @@ namespace dxvk {
    * queue family that it belongs to.
    */
   struct DxvkDeviceQueue {
-    VkQueue   queueHandle = VK_NULL_HANDLE;
-    uint32_t  queueFamily = 0;
-    uint32_t  queueIndex  = 0;
+    VkQueue       queueHandle = VK_NULL_HANDLE;
+    uint32_t      queueFamily = 0u;
+    uint32_t      queueIndex  = 0u;
+
+    DxvkDeviceQueueInfo properties = { };
   };
 
   /**
@@ -63,6 +67,7 @@ namespace dxvk {
   struct DxvkDeviceQueueSet {
     DxvkDeviceQueue graphics;
     DxvkDeviceQueue transfer;
+    DxvkDeviceQueue sparse;
   };
   
   /**
@@ -83,8 +88,9 @@ namespace dxvk {
       const Rc<DxvkInstance>&         instance,
       const Rc<DxvkAdapter>&          adapter,
       const Rc<vk::DeviceFn>&         vkd,
-      const DxvkDeviceExtensions&     extensions,
-      const DxvkDeviceFeatures&       features);
+      const DxvkDeviceCapabilities&   caps,
+      const DxvkDeviceQueueSet&       queues,
+      const DxvkQueueCallback&        queueCallback);
       
     ~DxvkDevice();
     
@@ -97,11 +103,44 @@ namespace dxvk {
     }
     
     /**
+     * \brief Vulkan instance functions
+     * \returns Vulkan instance functions
+     */
+    Rc<vk::InstanceFn> vki() const {
+      return m_instance->vki();
+    }
+    
+    /**
      * \brief Logical device handle
      * \returns The device handle
      */
     VkDevice handle() const {
       return m_vkd->device();
+    }
+
+    /**
+     * \brief D3DKMT device local handle
+     * \returns The device D3DKMT local handle
+     * \returns \c 0 if there's no matching D3DKMT device
+     */
+    D3DKMT_HANDLE kmtLocal() const {
+      return m_kmtLocal;
+    }
+
+    /**
+     * \brief Checks whether debug functionality is enabled
+     * \returns \c true if debug utils are enabled
+     */
+    DxvkDebugFlags debugFlags() const {
+      return m_debugFlags;
+    }
+
+    /**
+     * \brief Retrieves checkpoint buffer for debug purposes
+     * \returns Checkpoint buffer, or \c nullptr.
+     */
+    DxvkCheckpointBuffer* getCheckpointBuffer() {
+      return m_debugFlags.test(DxvkDebugFlag::Hang) ? &m_checkpoints : nullptr;
     }
 
     /**
@@ -131,7 +170,18 @@ namespace dxvk {
       return m_queues.transfer.queueHandle
           != m_queues.graphics.queueHandle;
     }
-    
+
+    /**
+     * \brief Queries sharing mode info
+     * \returns Sharing mode info
+     */
+    DxvkSharingModeInfo getSharingMode() const {
+      DxvkSharingModeInfo result = { };
+      result.queueFamilies[0] = m_queues.graphics.queueFamily;
+      result.queueFamilies[1] = m_queues.transfer.queueFamily;
+      return result;
+    }
+
     /**
      * \brief The instance
      * 
@@ -154,14 +204,6 @@ namespace dxvk {
     }
 
     /**
-     * \brief Enabled device extensions
-     * \returns Enabled device extensions
-     */
-    const DxvkDeviceExtensions& extensions() const {
-      return m_extensions;
-    }
-    
-    /**
      * \brief Enabled device features
      * \returns Enabled features
      */
@@ -178,6 +220,39 @@ namespace dxvk {
     }
 
     /**
+     * \brief Queries format feature support
+     *
+     * \param [in] format Format to query
+     * \returns Format feature bits
+     */
+    DxvkFormatFeatures getFormatFeatures(VkFormat format) const {
+      return m_adapter->getFormatFeatures(format);
+    }
+
+    /**
+     * \brief Queries format limits
+     *
+     * \param [in] query Format query info
+     * \returns Format limits if the given image is supported
+     */
+    std::optional<DxvkFormatLimits> getFormatLimits(
+      const DxvkFormatQuery&          query) const {
+      return m_adapter->getFormatLimits(query);
+    }
+
+
+    /**
+     * \brief Queries default shader compile options
+     *
+     * Can be overridden by the client API. Only applies to
+     * shaders using internal IR rather than SPIR-V binaries.
+     * \returns Device-global shader compile options.
+     */
+    DxvkShaderOptions getShaderCompileOptions() const {
+      return m_shaderOptions;
+    }
+
+    /**
      * \brief Get device status
      * 
      * This may report device loss in
@@ -189,6 +264,19 @@ namespace dxvk {
     }
 
     /**
+     * \brief Queries mapped image subresource layout
+     *
+     * Assumes that the image tiling is linear even
+     * if not explcitly set in the create info.
+     * \param [in] createInfo Image create info
+     * \param [in] subresource Subresource to query
+     * \returns Subresource layout
+     */
+    VkSubresourceLayout queryImageSubresourceLayout(
+      const DxvkImageCreateInfo&        createInfo,
+      const VkImageSubresource&         subresource);
+
+    /**
      * \brief Checks whether this is a UMA system
      *
      * Basically tests whether all heaps are device-local.
@@ -198,16 +286,77 @@ namespace dxvk {
     bool isUnifiedMemoryArchitecture() const;
 
     /**
+     * \brief Checks whether graphics pipeline libraries can be used
+     * \returns \c true if all required features are supported.
+     */
+    bool canUseGraphicsPipelineLibrary() const;
+
+    /**
+     * \brief Checks whether sample locations can be used
+     * \returns \c true if sample locations are supported for any of the given sample counts
+     */
+    bool canUseSampleLocations(VkSampleCountFlags samples) const;
+
+    /**
+     * \brief Checks whether to use mixed sample counts for the pipeline
+     *
+     * \param [in] shader Fragment shader
+     * \returns \c true if rasterizer and render target sample counts may mismatch
+     */
+    bool canUseMixedSamples(const Rc<DxvkShader>& shader) const;
+
+    /**
+     * \brief Checks whether pipelines should be tracked
+     * \returns \c true if pipelines need to be tracked
+     */
+    bool mustTrackPipelineLifetime() const;
+
+    /**
+     * \brief Checks whether descriptor heaps can be used
+     * \returns \c true if all required features are supported.
+     */
+    bool canUseDescriptorHeap() const {
+      return m_features.extDescriptorHeap.descriptorHeap;
+    }
+
+    /**
+     * \brief Checks whether descriptor buffers can be used
+     * \returns \c true if all required features are supported.
+     */
+    bool canUseDescriptorBuffer() const {
+      return m_features.extDescriptorBuffer.descriptorBuffer && !canUseDescriptorHeap();
+    }
+
+    /**
+     * \brief Checks whether CUDA interop is enabled
+     *
+     * Relevant for descriptor heap usage since CUDA interop still
+     * needs legacy image view and sampler handles.
+     * \returns \c true if all required features are supported.
+     */
+    bool hasCudaInterop() const {
+      return m_features.nvxImageViewHandle;
+    }
+
+    /**
+     * \brief Queries set layout for spec constant data UBO
+     * \returns Legacy descriptor set layout for spec data
+     */
+    VkDescriptorSetLayout getSpecDataSetLayout() {
+      return m_objects.pipelineManager().getSpecDataSetLayout();
+    }
+
+    /**
+     * \brief Queries default framebuffer size
+     * \returns Default framebuffer size
+     */
+    DxvkFramebufferSize getDefaultFramebufferSize() const;
+
+    /**
      * \brief Queries supported shader stages
      * \returns Supported shader pipeline stages
      */
     VkPipelineStageFlags getShaderPipelineStages() const;
-    
-    /**
-     * \brief Retrieves device options
-     * \returns Device options
-     */
-    DxvkDeviceOptions options() const;
 
     /**
      * \brief Retrieves performance hints
@@ -224,16 +373,6 @@ namespace dxvk {
     Rc<DxvkCommandList> createCommandList();
     
     /**
-     * \brief Creates a descriptor pool
-     * 
-     * Returns a previously recycled pool, or creates
-     * a new one if necessary. The context should take
-     * ownership of the returned pool.
-     * \returns Descriptor pool
-     */
-    Rc<DxvkDescriptorPool> createDescriptorPool();
-    
-    /**
      * \brief Creates a context
      * 
      * Creates a context object that can
@@ -246,7 +385,7 @@ namespace dxvk {
      * \brief Creates a GPU event
      * \returns New GPU event
      */
-    Rc<DxvkGpuEvent> createGpuEvent();
+    Rc<DxvkEvent> createGpuEvent();
 
     /**
      * \brief Creates a query
@@ -256,21 +395,28 @@ namespace dxvk {
      * \param [in] index Query index
      * \returns New query
      */
-    Rc<DxvkGpuQuery> createGpuQuery(
+    Rc<DxvkQuery> createGpuQuery(
             VkQueryType           type,
             VkQueryControlFlags   flags,
             uint32_t              index);
-    
+
     /**
-     * \brief Creates framebuffer for a set of render targets
-     * 
-     * Automatically deduces framebuffer dimensions
-     * from the supplied render target views.
-     * \param [in] renderTargets Render targets
-     * \returns The framebuffer object
+     * \brief Creates a raw GPU query
+     *
+     * \param [in] type Query type
+     * \returns New query
      */
-    Rc<DxvkFramebuffer> createFramebuffer(
-      const DxvkRenderTargets& renderTargets);
+    Rc<DxvkGpuQuery> createRawQuery(
+            VkQueryType           type);
+
+    /**
+     * \brief Creates new fence
+     *
+     * \param [in] info Fence create info
+     * \returns The fence
+     */
+    Rc<DxvkFence> createFence(
+      const DxvkFenceCreateInfo& fenceInfo);
     
     /**
      * \brief Creates a buffer object
@@ -282,18 +428,7 @@ namespace dxvk {
     Rc<DxvkBuffer> createBuffer(
       const DxvkBufferCreateInfo& createInfo,
             VkMemoryPropertyFlags memoryType);
-    
-    /**
-     * \brief Creates a buffer view
-     * 
-     * \param [in] buffer The buffer to view
-     * \param [in] createInfo Buffer view properties
-     * \returns The buffer view object
-     */
-    Rc<DxvkBufferView> createBufferView(
-      const Rc<DxvkBuffer>&           buffer,
-      const DxvkBufferViewCreateInfo& createInfo);
-    
+
     /**
      * \brief Creates an image object
      * 
@@ -306,42 +441,110 @@ namespace dxvk {
             VkMemoryPropertyFlags memoryType);
     
     /**
-     * \brief Creates an image view
-     * 
-     * \param [in] image The image to create a view for
-     * \param [in] createInfo Image view create info
-     * \returns The image view
-     */
-    Rc<DxvkImageView> createImageView(
-      const Rc<DxvkImage>&            image,
-      const DxvkImageViewCreateInfo&  createInfo);
-    
-    /**
      * \brief Creates a sampler object
      * 
      * \param [in] createInfo Sampler parameters
      * \returns Newly created sampler object
      */
     Rc<DxvkSampler> createSampler(
-      const DxvkSamplerCreateInfo&  createInfo);
-    
+      const DxvkSamplerKey&         createInfo);
+
     /**
-     * \brief Creates a shader module
-     * 
-     * \param [in] stage Shader stage
-     * \param [in] slotCount Resource slot count
-     * \param [in] slotInfos Resource slot descriptions
-     * \param [in] iface Inter-stage interface slots
-     * \param [in] code Shader code
-     * \returns New shader module
+     * \brief Creates local allocation cache
+     *
+     * \param [in] bufferUsage Required buffer usage
+     * \param [in] propertyFlags Memory properties
+     * \returns Allocation cache object
      */
-    Rc<DxvkShader> createShader(
-            VkShaderStageFlagBits     stage,
-            uint32_t                  slotCount,
-      const DxvkResourceSlot*         slotInfos,
-      const DxvkInterfaceSlots&       iface,
-      const SpirvCodeBuffer&          code);
-    
+    DxvkLocalAllocationCache createAllocationCache(
+            VkBufferUsageFlags    bufferUsage,
+            VkMemoryPropertyFlags propertyFlags);
+
+    /**
+     * \brief Creates a sparse page allocator
+     * \returns Sparse page allocator
+     */
+    Rc<DxvkSparsePageAllocator> createSparsePageAllocator();
+
+    /**
+     * \brief Creates built-in pipeline layout
+     *
+     * \param [in] flags Pipeline layout flags
+     * \param [in] pushDataStages Push data stage mask
+     * \param [in] pushDataSize Push data size
+     * \param [in] bindingCount Number of resource bindings
+     * \param [in] bindings Resource bindings
+     * \returns Unique pipeline layout
+     */
+    const DxvkPipelineLayout* createBuiltInPipelineLayout(
+            DxvkPipelineLayoutFlags         flags,
+            VkShaderStageFlags              pushDataStages,
+            VkDeviceSize                    pushDataSize,
+            uint32_t                        bindingCount,
+      const DxvkDescriptorSetLayoutBinding* bindings);
+
+    /**
+     * \brief Creates built-in compute pipeline
+     *
+     * \param [in] layout Pipeline layout
+     * \param [in] stage Shader stage info
+     */
+    VkPipeline createBuiltInComputePipeline(
+      const DxvkPipelineLayout*             layout,
+      const util::DxvkBuiltInShaderStage&   stage);
+
+    /**
+     * \brief Creates built-in graphics pipeline
+     *
+     * \param [in] layout Pipeline layout
+     * \param [in] state Pipeline state
+     */
+    VkPipeline createBuiltInGraphicsPipeline(
+      const DxvkPipelineLayout*             layout,
+      const util::DxvkBuiltInGraphicsState& state);
+
+    /**
+     * \brief Creates IR shader from cache
+     *
+     * Will try to look up and retrive the given shader from
+     * the shader cache. If no shader converter is provided
+     * and the look-up fails, this returns \c nullptr.
+     * \param [in] name Shader name
+     * \param [in] createInfo Shader create info
+     * \param [in] converter Shader converter to
+     *    use when cache look-upo fails.
+     */
+    Rc<DxvkShader> createCachedShader(
+      const std::string&                    name,
+      const DxvkIrShaderCreateInfo&         createInfo,
+      const Rc<DxvkIrShaderConverter>&      converter);
+
+    /**
+     * \brief Imports a buffer
+     *
+     * \param [in] createInfo Buffer create info
+     * \param [in] importInfo Buffer import info
+     * \param [in] memoryType Memory type flags
+     * \returns The buffer object
+     */
+    Rc<DxvkBuffer> importBuffer(
+      const DxvkBufferCreateInfo& createInfo,
+      const DxvkBufferImportInfo& importInfo,
+            VkMemoryPropertyFlags memoryType);
+
+    /**
+     * \brief Imports an image
+     *
+     * \param [in] createInfo Image create info
+     * \param [in] image Vulkan image to wrap
+     * \param [in] memoryType Memory type flags
+     * \returns The image object
+     */
+    Rc<DxvkImage> importImage(
+      const DxvkImageCreateInfo&  createInfo,
+            VkImage               image,
+            VkMemoryPropertyFlags memoryType);
+
     /**
      * \brief Retrieves stat counters
      * 
@@ -352,12 +555,54 @@ namespace dxvk {
     DxvkStatCounters getStatCounters();
 
     /**
-     * \brief Retrieves memors statistics
+     * \brief Queries memory statistics
      *
      * \param [in] heap Memory heap index
-     * \returns Memory stats for this heap
+     * \returns Memory usage for this heap
      */
     DxvkMemoryStats getMemoryStats(uint32_t heap);
+
+    /**
+     * \brief Queries detailed memory allocation statistics
+     *
+     * Expensive, should be used with caution.
+     * \param [out] stats Allocation statistics
+     * \returns Shared allocation cache stats
+     */
+    DxvkSharedAllocationCacheStats getMemoryAllocationStats(DxvkMemoryAllocationStats& stats);
+
+    /**
+     * \brief Queries descriptor properties
+     *
+     * And null descriptors.
+     */
+    const DxvkDescriptorProperties& getDescriptorProperties() {
+      return m_objects.descriptors();
+    }
+
+    /**
+     * \brief Queries sampler statistics
+     * \returns Sampler stats
+     */
+    DxvkSamplerStats getSamplerStats() {
+      return m_objects.samplerPool().getStats();
+    }
+
+    /**
+     * \brief Queries sampler descriptor set
+     * \returns Global sampler set and layout
+     */
+    DxvkSamplerDescriptorSet getSamplerDescriptorSet() {
+      return m_objects.samplerPool().getDescriptorSetInfo();
+    }
+
+    /**
+     * \brief Queries sampler descriptor set
+     * \returns Global sampler set and layout
+     */
+    DxvkDescriptorHeapBindingInfo getSamplerDescriptorHeap() {
+      return m_objects.samplerPool().getDescriptorHeapInfo();
+    }
 
     /**
      * \brief Retreves current frame ID
@@ -366,14 +611,19 @@ namespace dxvk {
     uint32_t getCurrentFrameId() const;
     
     /**
-     * \brief Initializes dummy resources
-     * 
-     * Should be called after creating the device in
-     * case the device initialization was successful
-     * and the device is usable.
+     * \brief Notifies adapter about memory allocation changes
+     *
+     * \param [in] heap Memory heap index
+     * \param [in] allocated Allocated size delta
+     * \param [in] used Used size delta
      */
-    void initResources();
-    
+    void notifyMemoryStats(
+            uint32_t            heap,
+            int64_t             allocated,
+            int64_t             used) {
+      m_adapter->notifyMemoryStats(heap, allocated, used);
+    }
+
     /**
      * \brief Registers a shader
      * \param [in] shader Newly compiled shader
@@ -382,19 +632,30 @@ namespace dxvk {
       const Rc<DxvkShader>&         shader);
     
     /**
+     * \brief Prioritizes compilation of a given shader
+     * \param [in] shader Shader to start compiling
+     */
+    void requestCompileShader(
+      const Rc<DxvkShader>&         shader);
+
+    /**
      * \brief Presents a swap chain image
      * 
      * Invokes the presenter's \c presentImage method on
      * the submission thread. The status of this operation
      * can be retrieved with \ref waitForSubmission.
      * \param [in] presenter The presenter
-     * \param [in] semaphore Sync semaphore
-     * \param [out] status Present status
+     * \param [in] frameId Frame ID
+     * \param [in] latencyFrameId App-provided Reflex frame ID
+     * \param [in] rectCount Number of dirty rectangles,
+     * \param [in] rects Dirty rectangles
      */
     void presentImage(
-      const Rc<vk::Presenter>&        presenter,
-            VkSemaphore               semaphore,
-            DxvkSubmitStatus*         status);
+      const Rc<Presenter>&            presenter,
+            uint64_t                  frameId,
+            uint64_t                  latencyFrameId,
+            uint32_t                  rectCount,
+      const VkRectLayerKHR*           rects);
     
     /**
      * \brief Submits a command list
@@ -402,13 +663,17 @@ namespace dxvk {
      * Submits the given command list to the device using
      * the given set of optional synchronization primitives.
      * \param [in] commandList The command list to submit
-     * \param [in] waitSync (Optional) Semaphore to wait on
-     * \param [in] wakeSync (Optional) Semaphore to notify
+     * \param [in] submissionId Submission timeline
      */
     void submitCommandList(
       const Rc<DxvkCommandList>&      commandList,
-            VkSemaphore               waitSync,
-            VkSemaphore               wakeSync);
+            uint64_t                  submissionId);
+
+    /**
+     * \brief Sets queue submission timeout
+     * \param [in] timeout Timeout, in nanoseconds
+     */
+    void setSubmissionTimeout(uint64_t timeout);
 
     /**
      * \brief Locks submission queue
@@ -433,23 +698,40 @@ namespace dxvk {
     }
 
     /**
-     * \brief Number of pending submissions
-     * 
-     * A return value of 0 indicates
-     * that the GPU is currently idle.
-     * \returns Pending submission count
+     * \brief Increments a given stat counter
+     *
+     * \param [in] counter Stat counter to increment
+     * \param [in] value Increment value
      */
-    uint32_t pendingSubmissions() const {
-      return m_submissionQueue.pendingSubmissions();
+    void addStatCtr(DxvkStatCounter counter, uint64_t value) {
+      std::lock_guard<sync::Spinlock> lock(m_statLock);
+      m_statCounters.addCtr(counter, value);
     }
 
     /**
-     * \brief Waits for a given submission
-     * 
-     * \param [in,out] status Submission status
-     * \returns Result of the submission
+     * \brief Waits for a given submission to be sent to the GPU
+     * \param [in] submission Submission timeline to wait for
      */
-    VkResult waitForSubmission(DxvkSubmitStatus* status);
+    void waitForSubmission(uint64_t submissionId);
+
+    /**
+     * \brief Waits for a fence to become signaled
+     *
+     * Treats the fence wait as a GPU sync point, which can
+     * be useful for device statistics. Should only be used
+     * if rendering is stalled because of this wait.
+     * \param [in] fence Fence to wait on
+     * \param [in] value Fence value
+     */
+    void waitForFence(sync::Fence& fence, uint64_t value);
+
+    /**
+     * \brief Waits for resource to become idle
+     *
+     * \param [in] resource Resource to wait for
+     * \param [in] access Access mode to check
+     */
+    void waitForResource(const DxvkPagedResource& resource, DxvkAccess access);
     
     /**
      * \brief Waits until the device becomes idle
@@ -468,36 +750,38 @@ namespace dxvk {
     Rc<DxvkInstance>            m_instance;
     Rc<DxvkAdapter>             m_adapter;
     Rc<vk::DeviceFn>            m_vkd;
-    DxvkDeviceExtensions        m_extensions;
+    D3DKMT_HANDLE               m_kmtLocal = 0;
+
+    DxvkDebugFlags              m_debugFlags;
+    DxvkDeviceQueueSet          m_queues;
 
     DxvkDeviceFeatures          m_features;
     DxvkDeviceInfo              m_properties;
-    
+
+    DxvkShaderOptions           m_shaderOptions;
+
     DxvkDevicePerfHints         m_perfHints;
     DxvkObjects                 m_objects;
+    DxvkCheckpointBuffer        m_checkpoints;
 
     sync::Spinlock              m_statLock;
     DxvkStatCounters            m_statCounters;
-    
-    DxvkDeviceQueueSet          m_queues;
-    
-    DxvkRecycler<DxvkCommandList,    16> m_recycledCommandLists;
-    DxvkRecycler<DxvkDescriptorPool, 16> m_recycledDescriptorPools;
-    
-    DxvkSubmissionQueue m_submissionQueue;
+
+    DxvkRecycler<DxvkCommandList, MaxNumQueuedCommandBuffers> m_recycledCommandLists;
+
+    DxvkSubmissionQueue         m_submissionQueue;
+
+    Rc<DxvkShaderCache>         m_shaderCache;
 
     DxvkDevicePerfHints getPerfHints();
-    
+
     void recycleCommandList(
       const Rc<DxvkCommandList>& cmdList);
-    
-    void recycleDescriptorPool(
-      const Rc<DxvkDescriptorPool>& pool);
-    
-    DxvkDeviceQueue getQueue(
-            uint32_t                family,
-            uint32_t                index) const;
-    
+
+    void determineShaderOptions();
+
+    void logBindingModel();
+
   };
   
 }

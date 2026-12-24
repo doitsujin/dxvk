@@ -1,100 +1,60 @@
 #pragma once
 
-#include <vector>
-
 #include "dxvk_include.h"
+#include "dxvk_limits.h"
 
 namespace dxvk {
 
-  class DxvkDevice;
-  
+  /**
+   * \brief Legacy Vulkan descriptor info
+   *
+   * This structure can be used directly with
+   * descriptor update templates.
+   */
+  union DxvkLegacyDescriptor {
+    VkDescriptorBufferInfo buffer;
+    VkDescriptorImageInfo image;
+    VkBufferView bufferView;
+  };
+
+
   /**
    * \brief Descriptor info
-   * 
-   * Stores information that is required to
-   * update a single resource descriptor.
+   *
+   * Stores a resource or view descriptor.
    */
-  union DxvkDescriptorInfo {
-    VkDescriptorImageInfo  image;
-    VkDescriptorBufferInfo buffer;
-    VkBufferView           texelBuffer;
-  };
-  
-  
-  /**
-   * \brief Descriptor pool
-   * 
-   * Wrapper around a Vulkan descriptor pool that
-   * descriptor sets can be allocated from.
-   */
-  class DxvkDescriptorPool : public RcObject {
-    
-  public:
-    
-    DxvkDescriptorPool(
-      const Rc<vk::DeviceFn>& vkd);
-    ~DxvkDescriptorPool();
-    
+  struct DxvkDescriptor {
+    /** Legacy view handle or buffer info, can be passed
+     *  directly to WriteDescriptorSet and friends */
+    DxvkLegacyDescriptor legacy;
+    /** Explicit padding to make msvc happy */
+    uint64_t reserved;
+    /** Actual descriptor data */
+    std::array<char, 256u> descriptor;
+
     /**
-     * \brief Allocates a descriptor set
-     * 
-     * \param [in] layout Descriptor set layout
-     * \returns The descriptor set
+     * \brief Computes host address range for descriptor data
+     *
+     * For use with descriptor heaps.
+     * \returns Host address range info
      */
-    VkDescriptorSet alloc(
-      VkDescriptorSetLayout layout);
-    
-    /**
-     * \brief Resets descriptor set allocator
-     * 
-     * Destroys all descriptor sets and
-     * resets the Vulkan descriptor pools.
-     */
-    void reset();
-    
-  private:
-    
-    Rc<vk::DeviceFn> m_vkd;
-    VkDescriptorPool m_pool;
-    
+    VkHostAddressRangeEXT getHostAddressRange() {
+      VkHostAddressRangeEXT result = { };
+      result.address = descriptor.data();
+      result.size = descriptor.size();
+      return result;
+    }
   };
 
 
   /**
-   * \brief Descriptor pool tracker
-   * 
-   * Tracks descriptor pools that are either full
-   * or no longer needed by the DXVK context. The
-   * command list will reset and recycle all pools
-   * once it has completed execution on the GPU.
+   * \brief Sampler descriptor info
+   *
+   * Stores info on a sampler descriptor.
    */
-  class DxvkDescriptorPoolTracker {
-
-  public:
-
-    DxvkDescriptorPoolTracker(DxvkDevice* device);
-    ~DxvkDescriptorPoolTracker();
-
-    /**
-     * \brief Adds a descriptor pool to track
-     * \param [in] pool The descriptor pool
-     */
-    void trackDescriptorPool(Rc<DxvkDescriptorPool> pool);
-    
-    /**
-     * \brief Resets event tracker
-     * 
-     * Resets all tracked descriptor pools
-     * and returns them to the device.
-     */
-    void reset();
-
-  private:
-
-    DxvkDevice* m_device;
-
-    std::vector<Rc<DxvkDescriptorPool>> m_pools;
-
+  struct DxvkSamplerDescriptor {
+    VkSampler samplerObject = VK_NULL_HANDLE;
+    uint16_t samplerIndex = 0u;
   };
-  
+
 }

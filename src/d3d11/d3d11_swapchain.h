@@ -4,32 +4,23 @@
 
 #include "../dxvk/hud/dxvk_hud.h"
 
-#include "../util/sync/sync_signal_win32.h"
+#include "../dxvk/dxvk_swapchain_blitter.h"
+
+#include "../util/sync/sync_signal.h"
 
 namespace dxvk {
   
   class D3D11Device;
   class D3D11DXGIDevice;
 
-  /**
-   * \brief Gamma control point
-   * 
-   * Control points are stored as normalized
-   * 16-bit unsigned integer values that will
-   * be converted back to floats in the shader.
-   */
-  struct D3D11_VK_GAMMA_CP {
-    uint16_t R, G, B, A;
-  };
-
-  class D3D11SwapChain : public ComObject<IDXGIVkSwapChain> {
+  class D3D11SwapChain : public ComObject<IDXGIVkSwapChain3> {
     constexpr static uint32_t DefaultFrameLatency = 1;
   public:
 
     D3D11SwapChain(
             D3D11DXGIDevice*          pContainer,
             D3D11Device*              pDevice,
-            HWND                      hWnd,
+            IDXGIVkSurfaceFactory*    pSurfaceFactory,
       const DXGI_SWAP_CHAIN_DESC1*    pDesc);
     
     ~D3D11SwapChain();
@@ -61,7 +52,9 @@ namespace dxvk {
     HANDLE STDMETHODCALLTYPE GetFrameLatencyEvent();
 
     HRESULT STDMETHODCALLTYPE ChangeProperties(
-      const DXGI_SWAP_CHAIN_DESC1*    pDesc);
+      const DXGI_SWAP_CHAIN_DESC1*    pDesc,
+      const UINT*                     pNodeMasks,
+            IUnknown* const*          ppPresentQueues);
 
     HRESULT STDMETHODCALLTYPE SetPresentRegion(
       const RECT*                     pRegion);
@@ -78,115 +71,136 @@ namespace dxvk {
             UINT                      PresentFlags,
       const DXGI_PRESENT_PARAMETERS*  pPresentParameters);
 
+    UINT STDMETHODCALLTYPE CheckColorSpaceSupport(
+            DXGI_COLOR_SPACE_TYPE     ColorSpace);
+
+    HRESULT STDMETHODCALLTYPE SetColorSpace(
+            DXGI_COLOR_SPACE_TYPE     ColorSpace);
+
+    HRESULT STDMETHODCALLTYPE SetHDRMetaData(
+      const DXGI_VK_HDR_METADATA*     pMetaData);
+
+    void STDMETHODCALLTYPE GetLastPresentCount(
+            UINT64*                   pLastPresentCount);
+
+    void STDMETHODCALLTYPE GetFrameStatistics(
+            DXGI_VK_FRAME_STATISTICS* pFrameStatistics);
+
+    void STDMETHODCALLTYPE SetTargetFrameRate(
+            double                    FrameRate);
+
+    HRESULT STDMETHODCALLTYPE SetBackgroundColor(
+      const DXGI_RGBA*                pColor);
+
+    HRESULT STDMETHODCALLTYPE SetRotation(
+            DXGI_MODE_ROTATION        Rotation);
+
+    HRESULT LatencySleep();
+
+    HRESULT SetLatencySleepMode(
+      const VkLatencySleepModeInfoNV& pSleepMode);
+
+    HRESULT SetLatencyMarker(
+            uint64_t                  FrameId,
+            VkLatencyMarkerNV         Marker);
+
+    size_t GetLatencyInfo(
+            uint32_t                  ReportCount,
+            VkLatencyTimingsFrameReportNV* pFrameReports);
+
   private:
+
+    using DirtyRectList = small_vector<VkRectLayerKHR, 4>;
 
     enum BindingIds : uint32_t {
       Image = 0,
       Gamma = 1,
     };
 
+    struct CompositionArgs {
+      VkOffset2D srcOffset;
+      VkOffset2D dstOffset;
+      VkExtent2D extent;
+      VkExtent2D resolution;
+    };
+
     Com<D3D11DXGIDevice, false> m_dxgiDevice;
     
-    D3D11Device*            m_parent;
-    HWND                    m_window;
+    D3D11Device*              m_parent;
+    Com<IDXGIVkSurfaceFactory> m_surfaceFactory;
 
-    DXGI_SWAP_CHAIN_DESC1   m_desc;
+    DXGI_SWAP_CHAIN_DESC1     m_desc;
 
-    Rc<DxvkDevice>          m_device;
-    Rc<DxvkContext>         m_context;
+    Rc<DxvkDevice>            m_device;
+    Rc<Presenter>             m_presenter;
 
-    Rc<vk::Presenter>       m_presenter;
+    Rc<hud::Hud>              m_hud;
 
-    Rc<DxvkShader>          m_vertShader;
-    Rc<DxvkShader>          m_fragShader;
+    Rc<DxvkSwapchainBlitter>  m_blitter;
 
-    Rc<DxvkSampler>         m_samplerFitting;
-    Rc<DxvkSampler>         m_samplerScaling;
+    small_vector<Com<D3D11Texture2D, false>, 4> m_backBuffers;
 
-    Rc<DxvkSampler>         m_gammaSampler;
-    Rc<DxvkImage>           m_gammaTexture;
-    Rc<DxvkImageView>       m_gammaTextureView;
+    Rc<DxvkImage>             m_compositionBuffer;
+    Rc<DxvkImage>             m_compositionScroll;
 
-    Rc<DxvkImage>           m_swapImage;
-    Rc<DxvkImage>           m_swapImageResolve;
-    Rc<DxvkImageView>       m_swapImageView;
+    Rc<DxvkShader>            m_compositionVs;
+    Rc<DxvkShader>            m_compositionFs;
 
-    Rc<hud::Hud>            m_hud;
+    uint64_t                  m_frameId      = DXGI_MAX_SWAP_CHAIN_BUFFERS;
+    uint32_t                  m_frameLatency = DefaultFrameLatency;
+    uint32_t                  m_frameLatencyCap = 0;
+    HANDLE                    m_frameLatencyEvent = nullptr;
+    Rc<sync::CallbackFence>   m_frameLatencySignal;
 
-    DxvkInputAssemblyState  m_iaState;
-    DxvkRasterizerState     m_rsState;
-    DxvkMultisampleState    m_msState;
-    DxvkDepthStencilState   m_dsState;
-    DxvkLogicOpState        m_loState;
-    DxvkBlendMode           m_blendMode;
+    std::atomic<uint64_t>     m_nextLatencyFrameId = 0;
 
-    D3D11Texture2D*         m_backBuffer = nullptr;
+    VkColorSpaceKHR           m_colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    VkClearColorValue         m_clearColor = {};
 
-    DxvkSubmitStatus        m_presentStatus;
+    double                    m_targetFrameRate = 0.0;
 
-    std::vector<Rc<DxvkImageView>> m_imageViews;
+    Rc<DxvkImageView> GetBackBufferView();
 
-    uint64_t                m_frameId      = DXGI_MAX_SWAP_CHAIN_BUFFERS;
-    uint32_t                m_frameLatency = DefaultFrameLatency;
-    uint32_t                m_frameLatencyCap = 0;
-    HANDLE                  m_frameLatencyEvent = nullptr;
-    Rc<sync::Win32Fence>    m_frameLatencySignal;
+    HRESULT PresentImage(
+            UINT                      SyncInterval,
+      const DXGI_PRESENT_PARAMETERS*  pPresentParameters);
 
-    bool                    m_dirty = true;
-    bool                    m_vsync = true;
-
-    HRESULT PresentImage(UINT SyncInterval);
-
-    void SubmitPresent(
-            D3D11ImmediateContext*  pContext,
-      const vk::PresenterSync&      Sync,
-            uint32_t                FrameId);
-
-    void SynchronizePresent();
-
-    void RecreateSwapChain(
-            BOOL                      Vsync);
+    void RotateBackBuffers(D3D11ImmediateContext* ctx);
 
     void CreateFrameLatencyEvent();
 
     void CreatePresenter();
 
-    void CreateRenderTargetViews();
+    void CreateBackBuffers();
 
-    void CreateBackBuffer();
+    void CreateBlitter();
 
-    void CreateGammaTexture(
-            UINT                NumControlPoints,
-      const D3D11_VK_GAMMA_CP*  pControlPoints);
-    
     void DestroyFrameLatencyEvent();
 
-    void DestroyGammaTexture();
-    
-    void CreateHud();
-
-    void InitRenderState();
-
-    void InitSamplers();
-
-    void InitShaders();
-
-    void SignalFrameLatencyEvent();
+    void SyncFrameLatency();
 
     uint32_t GetActualFrameLatency();
-    
-    uint32_t PickFormats(
-            DXGI_FORMAT               Format,
-            VkSurfaceFormatKHR*       pDstFormats);
-    
-    uint32_t PickPresentModes(
-            BOOL                      Vsync,
-            VkPresentModeKHR*         pDstModes);
-    
-    uint32_t PickImageCount(
-            UINT                      Preferred);
-    
-    VkFullScreenExclusiveEXT PickFullscreenMode();
+
+    VkSurfaceFormatKHR GetSurfaceFormat(DXGI_FORMAT Format);
+
+    Com<D3D11ReflexDevice> GetReflexDevice();
+
+    VkRect2D ComputeSrcPresentRect() const;
+
+    VkRect2D ComputeDstPresentRect(VkExtent2D DstSize, VkExtent2D SrcSize) const;
+
+    void CompositeIncrementalPresent(
+            D3D11ImmediateContext*   pContext,
+      const DXGI_PRESENT_PARAMETERS* pPresentParameters);
+
+    bool UseIncrementalPresent(
+      const DXGI_PRESENT_PARAMETERS* pPresentParameters) const;
+
+    void CreateCompositionShaders();
+
+    DirtyRectList NormalizeDirtyRects(const DXGI_PRESENT_PARAMETERS* pPresentParameters, VkRect2D Bounds) const;
+
+    void AddDirtyRect(DirtyRectList& List, RECT Rect, VkRect2D Bounds) const;
 
     std::string GetApiName() const;
 

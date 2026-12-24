@@ -1,9 +1,13 @@
 #pragma once
 
+#include <functional>
+
 #include "d3d11_context.h"
 
 namespace dxvk {
   
+  using D3D11ChunkDispatchProc = std::function<uint64_t (DxvkCsChunkRef&&, uint64_t, GpuFlushType)>;
+
   class D3D11CommandList : public D3D11DeviceChild<ID3D11CommandList> {
     
   public:
@@ -18,35 +22,53 @@ namespace dxvk {
             REFIID  riid,
             void**  ppvObject) final;
     
-    void STDMETHODCALLTYPE GetDevice(
-            ID3D11Device **ppDevice) final;
-    
     UINT STDMETHODCALLTYPE GetContextFlags() final;
     
-    void AddChunk(
-            DxvkCsChunkRef&&    Chunk);
-
     void AddQuery(
             D3D11Query*         pQuery);
     
-    void EmitToCommandList(
-            ID3D11CommandList*  pCommandList);
-    
+    uint64_t AddChunk(
+            DxvkCsChunkRef&&    Chunk,
+            uint64_t            Cost);
+
+    uint64_t AddCommandList(
+            D3D11CommandList*   pCommandList);
+
     void EmitToCsThread(
-            DxvkCsThread*       CsThread);
-    
+      const D3D11ChunkDispatchProc& DispatchProc);
+
+    void TrackResourceUsage(
+            ID3D11Resource*     pResource,
+            D3D11_RESOURCE_DIMENSION ResourceType,
+            UINT                Subresource,
+            uint64_t            ChunkId);
+
   private:
-    
-    D3D11Device* const m_device;
-    UINT         const m_contextFlags;
-    
-    std::vector<DxvkCsChunkRef>         m_chunks;
+
+    struct ChunkEntry {
+      ChunkEntry() = default;
+      ChunkEntry(DxvkCsChunkRef&& c, uint64_t v)
+      : chunk(std::move(c)), cost(v) { }
+      DxvkCsChunkRef chunk = { };
+      uint64_t cost = 0u;
+    };
+
+    struct TrackedResource {
+      D3D11ResourceRef  ref;
+      uint64_t          chunkId;
+    };
+
+    UINT m_contextFlags = 0u;
+
+    std::vector<ChunkEntry>             m_chunks;
     std::vector<Com<D3D11Query, false>> m_queries;
+    std::vector<TrackedResource>        m_resources;
 
-    std::atomic<bool> m_submitted = { false };
-    std::atomic<bool> m_warned    = { false };
+    D3DDestructionNotifier              m_destructionNotifier;
 
-    void MarkSubmitted();
+    void TrackResourceSequenceNumber(
+      const D3D11ResourceRef&   Resource,
+            uint64_t            Seq);
     
   };
   

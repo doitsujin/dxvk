@@ -28,13 +28,14 @@ namespace dxvk {
      * return \c nullptr and a new object has to be created.
      * \return An object, or \c nullptr
      */
-    Rc<T> retrieveObject() {
-      std::lock_guard<std::mutex> lock(m_mutex);
+    template<typename... Args>
+    Rc<T> retrieveObject(Args&&... args) {
+      std::lock_guard<dxvk::mutex> lock(m_mutex);
+
+      if (!m_index)
+        return new T(std::forward<Args>(args)...);
       
-      if (m_objectId == 0)
-        return nullptr;
-      
-      return m_objects.at(--m_objectId);
+      return std::exchange(m_objects.at(--m_index), Rc<T>());
     }
     
     /**
@@ -46,17 +47,18 @@ namespace dxvk {
      * \param [in] object The object to return
      */
     void returnObject(const Rc<T>& object) {
-      std::lock_guard<std::mutex> lock(m_mutex);
+      std::lock_guard<dxvk::mutex> lock(m_mutex);
       
-      if (m_objectId < N)
-        m_objects.at(m_objectId++) = object;
+      if (m_index < N)
+        m_objects.at(m_index++) = object;
     }
     
   private:
     
-    std::mutex           m_mutex;
-    std::array<Rc<T>, N> m_objects;
-    size_t               m_objectId = 0;
+    dxvk::mutex           m_mutex;
+    std::array<Rc<T>, N>  m_objects;
+
+    size_t                m_index = 0;
     
   };
   

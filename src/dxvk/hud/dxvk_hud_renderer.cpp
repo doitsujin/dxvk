@@ -1,363 +1,511 @@
 #include "dxvk_hud_renderer.h"
 
-#include <hud_line_frag.h>
-#include <hud_line_vert.h>
-
 #include <hud_text_frag.h>
 #include <hud_text_vert.h>
 
 namespace dxvk::hud {
   
+  struct HudGlyphGpuData {
+    int16_t x;
+    int16_t y;
+    int16_t w;
+    int16_t h;
+    int16_t originX;
+    int16_t originY;
+  };
+
+
+  struct HudFontGpuData {
+    float size;
+    float advance;
+    uint32_t padding[2];
+    HudGlyphGpuData glyphs[256];
+  };
+
+
+
+  static const std::array<VkSpecializationMapEntry, 2> HudSpecConstantMap = {{
+    { 0, offsetof(HudSpecConstants, dstSpace),  sizeof(VkColorSpaceKHR) },
+    { 1, offsetof(HudSpecConstants, dstIsSrgb), sizeof(VkBool32) },
+  }};
+
+
+
   HudRenderer::HudRenderer(const Rc<DxvkDevice>& device)
-  : m_mode          (Mode::RenderNone),
-    m_surfaceSize   { 0, 0 },
-    m_textShaders   (createTextShaders(device)),
-    m_lineShaders   (createLineShaders(device)),
-    m_fontImage     (createFontImage(device)),
-    m_fontView      (createFontView(device)),
-    m_fontSampler   (createFontSampler(device)),
-    m_vertexBuffer  (createVertexBuffer(device)) {
-    this->initFontTexture(device);
-    this->initCharMap();
+  : m_device              (device),
+    m_textPipelineLayout  (createPipelineLayout()) {
+
   }
   
   
   HudRenderer::~HudRenderer() {
-    
-  }
-  
-  
-  void HudRenderer::beginFrame(const Rc<DxvkContext>& context, VkExtent2D surfaceSize) {
-    context->bindResourceSampler(0, m_fontSampler);
-    context->bindResourceView   (0, m_fontView, nullptr);
-    
-    m_mode        = Mode::RenderNone;
-    m_surfaceSize = surfaceSize;
-    m_context     = context;
+    auto vk = m_device->vkd();
 
-    allocVertexBufferSlice();
+    for (const auto& p : m_textPipelines)
+      vk->vkDestroyPipeline(vk->device(), p.second, nullptr);
   }
   
   
+  void HudRenderer::beginFrame(
+    const Rc<DxvkCommandList>&ctx,
+    const Rc<DxvkImageView>&  dstView,
+    const HudOptions&         options) {
+    if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture))) {
+      ctx->cmdBeginDebugUtilsLabel(DxvkCmdBuffer::ExecBuffer,
+        vk::makeLabel(0xf0c0dc, "HUD"));
+    }
+
+    if (!m_fontTextureView) {
+      createFontResources();
+      uploadFontResources(ctx);
+    }
+
+    VkExtent3D extent = dstView->mipLevelExtent(0u);
+
+    m_pushConstants.surfaceSize = { extent.width, extent.height };
+    m_pushConstants.opacity = options.opacity;
+    m_pushConstants.scale = options.scale;
+    m_pushConstants.sampler = m_fontSampler->getDescriptor().samplerIndex;
+
+    VkViewport viewport = { };
+    viewport.x = 0.0f;
+    viewport.y = 0.0f;
+    viewport.width = float(extent.width);
+    viewport.height = float(extent.height);
+    viewport.minDepth = 0.0f;
+    viewport.maxDepth = 1.0f;
+
+    VkRect2D scissor = { };
+    scissor.offset = { 0u, 0u };
+    scissor.extent = { extent.width, extent.height };
+
+    ctx->cmdSetViewport(1, &viewport);
+    ctx->cmdSetScissor(1, &scissor);
+  }
+  
+  
+  void HudRenderer::endFrame(
+    const Rc<DxvkCommandList>&ctx) {
+    if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
+      ctx->cmdEndDebugUtilsLabel(DxvkCmdBuffer::ExecBuffer);
+  }
+
+
   void HudRenderer::drawText(
-          float             size,
-          HudPos            pos,
-          HudColor          color,
-    const std::string&      text) {
-    beginTextRendering();
+          uint32_t            size,
+          HudPos              pos,
+          uint32_t            color,
+    const std::string&        text) {
+    if (text.empty())
+      return;
 
-    const float xscale = 1.0f / std::max(float(m_surfaceSize.width),  1.0f);
-    const float yscale = 1.0f / std::max(float(m_surfaceSize.height), 1.0f);
+    auto& draw = m_textDraws.emplace_back();
+    draw.textOffset = m_textData.size();
+    draw.textLength = text.size();
+    draw.fontSize = size;
+    draw.posX = pos.x;
+    draw.posY = pos.y;
+    draw.color = color;
 
-    uint32_t vertexCount = 6 * text.size();
+    m_textData.resize(draw.textOffset + draw.textLength);
+    std::memcpy(&m_textData[draw.textOffset], text.data(), draw.textLength);
+  }
 
-    if (m_currTextVertex   + vertexCount > MaxTextVertexCount
-     || m_currTextInstance + 1           > MaxTextInstanceCount)
-      allocVertexBufferSlice();
 
-    m_context->draw(vertexCount, 1, m_currTextVertex, m_currTextInstance);
+  void HudRenderer::flushDraws(
+    const Rc<DxvkCommandList>&ctx,
+    const Rc<DxvkImageView>&  dstView,
+    const HudOptions&         options) {
+    if (m_textDraws.empty())
+      return;
 
-    const float sizeFactor = size / float(g_hudFont.size);
-    
-    for (size_t i = 0; i < text.size(); i++) {
-      const HudGlyph& glyph = g_hudFont.glyphs[
-        m_charMap[uint8_t(text[i])]];
-      
-      HudPos size  = {
-        sizeFactor * float(glyph.w),
-        sizeFactor * float(glyph.h) };
-      
-      HudPos origin = {
-        pos.x - sizeFactor * float(glyph.originX),
-        pos.y - sizeFactor * float(glyph.originY) };
-      
-      HudPos posTl = { xscale * (origin.x),          yscale * (origin.y)          };
-      HudPos posBr = { xscale * (origin.x + size.x), yscale * (origin.y + size.y) };
-      
-      HudTexCoord texTl = { uint32_t(glyph.x),           uint32_t(glyph.y)           };
-      HudTexCoord texBr = { uint32_t(glyph.x + glyph.w), uint32_t(glyph.y + glyph.h) };
+    // Align text size so that we're guaranteed to be able to put draw
+    // parameters where we want, and can also upload data without
+    // running into perf issues due to incomplete cache lines.
+    size_t textSizeAligned = align(m_textData.size(), 256u);
+    m_textData.resize(textSizeAligned);
 
-      uint32_t idx = 6 * i + m_currTextVertex;
-      
-      m_vertexData->textVertices[idx + 0].position = { posTl.x, posTl.y };
-      m_vertexData->textVertices[idx + 0].texcoord = { texTl.u, texTl.v };
-      
-      m_vertexData->textVertices[idx + 1].position = { posBr.x, posTl.y };
-      m_vertexData->textVertices[idx + 1].texcoord = { texBr.u, texTl.v };
-      
-      m_vertexData->textVertices[idx + 2].position = { posTl.x, posBr.y };
-      m_vertexData->textVertices[idx + 2].texcoord = { texTl.u, texBr.v };
-      
-      m_vertexData->textVertices[idx + 3].position = { posBr.x, posBr.y };
-      m_vertexData->textVertices[idx + 3].texcoord = { texBr.u, texBr.v };
-      
-      m_vertexData->textVertices[idx + 4].position = { posTl.x, posBr.y };
-      m_vertexData->textVertices[idx + 4].texcoord = { texTl.u, texBr.v };
-      
-      m_vertexData->textVertices[idx + 5].position = { posBr.x, posTl.y };
-      m_vertexData->textVertices[idx + 5].texcoord = { texBr.u, texTl.v };
-      
-      pos.x += sizeFactor * static_cast<float>(g_hudFont.advance);
+    // We'll use indirect draws and then just use aligned subsections
+    // of the data buffer to write our draw parameters
+    size_t drawInfoSize = align(m_textDraws.size() * sizeof(HudTextDrawInfo), 256u);
+    size_t drawArgsSize = align(m_textDraws.size() * sizeof(VkDrawIndirectCommand), 256u);
+
+    // Align buffer size to something large so we don't recreate it all the time
+    size_t bufferSize = align(textSizeAligned + drawInfoSize + drawArgsSize, 2048u);
+
+    if (!m_textBuffer || m_textBuffer->info().size < bufferSize) {
+      DxvkBufferCreateInfo textBufferInfo = { };
+      textBufferInfo.size = bufferSize;
+      textBufferInfo.usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
+                           | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                           | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
+      textBufferInfo.stages = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT
+                            | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+      textBufferInfo.access = VK_ACCESS_SHADER_READ_BIT
+                            | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+      textBufferInfo.debugName = "HUD text buffer";
+
+      m_textBuffer = m_device->createBuffer(textBufferInfo,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+
+      DxvkBufferViewKey textViewInfo = { };
+      textViewInfo.format = VK_FORMAT_R8_UINT;
+      textViewInfo.offset = 0u;
+      textViewInfo.size = bufferSize;
+      textViewInfo.usage = VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
+
+      m_textBufferView = m_textBuffer->createView(textViewInfo);
+    } else {
+      // Discard and invalidate buffer so we can safely update it
+      auto storage = m_textBuffer->assignStorage(Rc<DxvkResourceAllocation>(m_textBuffer->allocateStorage()));
+      ctx->track(std::move(storage));
     }
 
-    m_vertexData->textColors[m_currTextInstance] = color;
+    // Upload aligned text data in such a way that we write full cache lines
+    std::memcpy(m_textBuffer->mapPtr(0), m_textData.data(), textSizeAligned);
 
-    m_currTextVertex   += vertexCount;
-    m_currTextInstance += 1;
-  }
-  
-  
-  void HudRenderer::drawLines(
-          size_t            vertexCount,
-    const HudLineVertex*    vertexData) {
-    beginLineRendering();
+    // Upload draw parameters and pad aligned region with zeroes
+    size_t drawInfoCopySize = m_textDraws.size() * sizeof(HudTextDrawInfo);
+    std::memcpy(m_textBuffer->mapPtr(textSizeAligned), m_textDraws.data(), drawInfoCopySize);
+    std::memset(m_textBuffer->mapPtr(textSizeAligned + drawInfoCopySize), 0, drawInfoSize - drawInfoCopySize);
 
-    const float xscale = 1.0f / std::max(float(m_surfaceSize.width),  1.0f);
-    const float yscale = 1.0f / std::max(float(m_surfaceSize.height), 1.0f);
+    // Emit indirect draw parameters
+    size_t drawArgWriteSize = m_textDraws.size() * sizeof(VkDrawIndirectCommand);
+    size_t drawArgOffset = textSizeAligned + drawInfoSize;
 
-    if (m_currLineVertex + vertexCount > MaxLineVertexCount)
-      allocVertexBufferSlice();
+    auto drawArgs = reinterpret_cast<VkDrawIndirectCommand*>(m_textBuffer->mapPtr(drawArgOffset));
 
-    m_context->draw(vertexCount, 1, m_currLineVertex, 0);
-    
-    for (size_t i = 0; i < vertexCount; i++) {
-      uint32_t idx = m_currLineVertex + i;
-
-      m_vertexData->lineVertices[idx].position = {
-        xscale * vertexData[i].position.x,
-        yscale * vertexData[i].position.y };
-      m_vertexData->lineVertices[idx].color = vertexData[i].color;
+    for (size_t i = 0; i < m_textDraws.size(); i++) {
+      drawArgs[i].vertexCount = 6u * m_textDraws[i].textLength;
+      drawArgs[i].instanceCount = 1u;
+      drawArgs[i].firstVertex = 0u;
+      drawArgs[i].firstInstance = 0u;
     }
 
-    m_currLineVertex += vertexCount;
+    std::memset(m_textBuffer->mapPtr(drawArgOffset + drawArgWriteSize), 0, drawArgsSize - drawArgWriteSize);
+
+    // Draw the actual text
+    DxvkResourceBufferInfo textBufferInfo = m_textBuffer->getSliceInfo(textSizeAligned, drawInfoSize);
+    DxvkResourceBufferInfo drawBufferInfo = m_textBuffer->getSliceInfo(drawArgOffset, drawArgWriteSize);
+
+    drawTextIndirect(ctx, getPipelineKey(dstView),
+      drawBufferInfo, textBufferInfo,
+      m_textBufferView, m_textDraws.size());
+
+    // Ensure all used resources are kept alive
+    ctx->track(m_textBuffer, DxvkAccess::Read);
+    ctx->track(m_fontBuffer, DxvkAccess::Read);
+    ctx->track(m_fontTexture, DxvkAccess::Read);
+    ctx->track(m_fontSampler);
+
+    // Reset internal text buffers
+    m_textDraws.clear();
+    m_textData.clear();
   }
-  
-  
-  void HudRenderer::allocVertexBufferSlice() {
-    auto vertexSlice = m_vertexBuffer->allocSlice();
-    m_context->invalidateBuffer(m_vertexBuffer, vertexSlice);
-    
-    m_currTextVertex    = 0;
-    m_currTextInstance  = 0;
-    m_currLineVertex    = 0;
 
-    m_vertexData = reinterpret_cast<VertexBufferData*>(vertexSlice.mapPtr);
+
+  void HudRenderer::drawTextIndirect(
+    const Rc<DxvkCommandList>&ctx,
+    const HudPipelineKey&     key,
+    const DxvkResourceBufferInfo& drawArgs,
+    const DxvkResourceBufferInfo& drawInfos,
+    const Rc<DxvkBufferView>& textView,
+          uint32_t            drawCount) {
+    // Bind the correct pipeline for the swap chain
+    VkPipeline pipeline = getPipeline(key);
+
+    ctx->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer,
+      VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+
+    // Bind resources
+    std::array<DxvkDescriptorWrite, 4u> descriptors = { };
+    descriptors[0u].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    descriptors[0u].buffer = m_fontBuffer->getSliceInfo();
+
+    descriptors[1u].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    descriptors[1u].buffer = drawInfos;
+
+    descriptors[2u].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+    descriptors[2u].descriptor = textView->getDescriptor(false);
+
+    descriptors[3u].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    descriptors[3u].descriptor = m_fontTextureView->getDescriptor();
+
+    ctx->bindResources(DxvkCmdBuffer::ExecBuffer,
+      m_textPipelineLayout, descriptors.size(), descriptors.data(),
+      sizeof(m_pushConstants), &m_pushConstants);
+
+    // Emit the actual draw call
+    ctx->cmdDrawIndirect(drawArgs.buffer, drawArgs.offset,
+      drawCount, sizeof(VkDrawIndirectCommand));
   }
 
 
-  void HudRenderer::beginTextRendering() {
-    if (m_mode != Mode::RenderText) {
-      m_mode = Mode::RenderText;
+  HudPipelineKey HudRenderer::getPipelineKey(
+    const Rc<DxvkImageView>&  dstView) const {
+    HudPipelineKey key;
+    key.format = dstView->info().format;
+    key.colorSpace = dstView->image()->info().colorSpace;
+    return key;
+  }
 
-      m_context->bindVertexBuffer(0, DxvkBufferSlice(m_vertexBuffer, offsetof(VertexBufferData, textVertices), sizeof(HudTextVertex) * MaxTextVertexCount), sizeof(HudTextVertex));
-      m_context->bindVertexBuffer(1, DxvkBufferSlice(m_vertexBuffer, offsetof(VertexBufferData, textColors), sizeof(HudColor) * MaxTextInstanceCount), sizeof(HudColor));
 
-      m_context->bindShader(VK_SHADER_STAGE_VERTEX_BIT,   m_textShaders.vert);
-      m_context->bindShader(VK_SHADER_STAGE_FRAGMENT_BIT, m_textShaders.frag);
-      
-      static const DxvkInputAssemblyState iaState = {
-        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-        VK_FALSE, 0 };
+  HudSpecConstants HudRenderer::getSpecConstants(
+    const HudPipelineKey&     key) const {
+    HudSpecConstants result = { };
+    result.dstSpace = key.colorSpace;
+    result.dstIsSrgb = lookupFormatInfo(key.format)->flags.test(DxvkFormatFlag::ColorSpaceSrgb);
+    return result;
+  }
 
-      static const std::array<DxvkVertexAttribute, 3> ilAttributes = {{
-        { 0, 0, VK_FORMAT_R32G32_SFLOAT,       offsetof(HudTextVertex, position) },
-        { 1, 0, VK_FORMAT_R32G32_UINT,         offsetof(HudTextVertex, texcoord) },
-        { 2, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0 },
-      }};
-      
-      static const std::array<DxvkVertexBinding, 2> ilBindings = {{
-        { 0, 0, VK_VERTEX_INPUT_RATE_VERTEX   },
-        { 1, 1, VK_VERTEX_INPUT_RATE_INSTANCE },
-      }};
-      
-      m_context->setInputAssemblyState(iaState);
-      m_context->setInputLayout(
-        ilAttributes.size(),
-        ilAttributes.data(),
-        ilBindings.size(),
-        ilBindings.data());
+
+  HudPushConstants HudRenderer::getPushConstants() const {
+    return m_pushConstants;
+  }
+
+
+  VkSpecializationInfo HudRenderer::getSpecInfo(
+    const HudSpecConstants*   constants) const {
+    VkSpecializationInfo specInfo = { };
+    specInfo.mapEntryCount = HudSpecConstantMap.size();
+    specInfo.pMapEntries = HudSpecConstantMap.data();
+    specInfo.dataSize = sizeof(*constants);
+    specInfo.pData = constants;
+    return specInfo;
+  }
+
+
+  void HudRenderer::createFontResources() {
+    DxvkBufferCreateInfo fontBufferInfo;
+    fontBufferInfo.size = sizeof(HudFontGpuData);
+    fontBufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT
+                         | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                         | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    fontBufferInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT
+                          | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+    fontBufferInfo.access = VK_ACCESS_TRANSFER_WRITE_BIT
+                          | VK_ACCESS_TRANSFER_READ_BIT
+                          | VK_ACCESS_SHADER_READ_BIT;
+    fontBufferInfo.debugName = "HUD font metadata";
+
+    m_fontBuffer = m_device->createBuffer(fontBufferInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+    DxvkImageCreateInfo fontTextureInfo;
+    fontTextureInfo.type = VK_IMAGE_TYPE_2D;
+    fontTextureInfo.format = VK_FORMAT_R8_UNORM;
+    fontTextureInfo.sampleCount = VK_SAMPLE_COUNT_1_BIT;
+    fontTextureInfo.extent = { g_hudFont.width, g_hudFont.height, 1u };
+    fontTextureInfo.numLayers = 1u;
+    fontTextureInfo.mipLevels = 1u;
+    fontTextureInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                          | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                          | VK_IMAGE_USAGE_SAMPLED_BIT;
+    fontTextureInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT
+                           | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    fontTextureInfo.access = VK_ACCESS_TRANSFER_WRITE_BIT
+                           | VK_ACCESS_TRANSFER_READ_BIT
+                           | VK_ACCESS_SHADER_READ_BIT;
+    fontTextureInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    fontTextureInfo.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    fontTextureInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    fontTextureInfo.debugName = "HUD font texture";
+
+    m_fontTexture = m_device->createImage(fontTextureInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+    DxvkImageViewKey fontTextureViewInfo;
+    fontTextureViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    fontTextureViewInfo.format = VK_FORMAT_R8_UNORM;
+    fontTextureViewInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    fontTextureViewInfo.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+    fontTextureViewInfo.mipIndex = 0u;
+    fontTextureViewInfo.mipCount = 1u;
+    fontTextureViewInfo.layerIndex = 0u;
+    fontTextureViewInfo.layerCount = 1u;
+
+    m_fontTextureView = m_fontTexture->createView(fontTextureViewInfo);
+
+    DxvkSamplerKey samplerInfo;
+    samplerInfo.setFilter(VK_FILTER_LINEAR,
+      VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST);
+    samplerInfo.setAddressModes(
+      VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    samplerInfo.setUsePixelCoordinates(true);
+
+    m_fontSampler = m_device->createSampler(samplerInfo);
+  }
+
+
+  void HudRenderer::uploadFontResources(
+    const Rc<DxvkCommandList>&ctx) {
+    size_t bufferDataSize = sizeof(HudFontGpuData);
+    size_t textureDataSize = g_hudFont.width * g_hudFont.height;
+
+    DxvkBufferCreateInfo bufferInfo;
+    bufferInfo.size = bufferDataSize + textureDataSize;
+    bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bufferInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    bufferInfo.access = VK_ACCESS_TRANSFER_READ_BIT;
+
+    auto uploadBuffer = m_device->createBuffer(bufferInfo,
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+
+    HudFontGpuData glyphData = { };
+    glyphData.size = float(g_hudFont.size);
+    glyphData.advance = float(g_hudFont.advance);
+
+    for (size_t i = 0; i < g_hudFont.charCount; i++) {
+      auto& src = g_hudFont.glyphs[i];
+      auto& dst = glyphData.glyphs[src.codePoint];
+
+      dst.x = src.x;
+      dst.y = src.y;
+      dst.w = src.w;
+      dst.h = src.h;
+      dst.originX = src.originX;
+      dst.originY = src.originY;
     }
+
+    std::memcpy(uploadBuffer->mapPtr(0), &glyphData, bufferDataSize);
+    std::memcpy(uploadBuffer->mapPtr(bufferDataSize), g_hudFont.texture, textureDataSize);
+
+    auto uploadSlice = uploadBuffer->getSliceInfo();
+    auto fontSlice = m_fontBuffer->getSliceInfo();
+
+    VkImageMemoryBarrier2 imageBarrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+    imageBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    imageBarrier.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    imageBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    imageBarrier.newLayout = m_fontTexture->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    imageBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    imageBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    imageBarrier.image = m_fontTexture->handle();
+    imageBarrier.subresourceRange = m_fontTexture->getAvailableSubresources();
+
+    VkDependencyInfo depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    depInfo.imageMemoryBarrierCount = 1u;
+    depInfo.pImageMemoryBarriers = &imageBarrier;
+
+    ctx->cmdPipelineBarrier(DxvkCmdBuffer::InitBuffer, &depInfo);
+
+    VkBufferCopy2 bufferRegion = { VK_STRUCTURE_TYPE_BUFFER_COPY_2 };
+    bufferRegion.srcOffset = uploadSlice.offset;
+    bufferRegion.dstOffset = fontSlice.offset;
+    bufferRegion.size = bufferDataSize;
+
+    VkCopyBufferInfo2 bufferCopy = { VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2 };
+    bufferCopy.srcBuffer = uploadSlice.buffer;
+    bufferCopy.dstBuffer = fontSlice.buffer;
+    bufferCopy.regionCount = 1;
+    bufferCopy.pRegions = &bufferRegion;
+
+    ctx->cmdCopyBuffer(DxvkCmdBuffer::InitBuffer, &bufferCopy);
+
+    VkBufferImageCopy2 imageRegion = { VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2 };
+    imageRegion.bufferOffset = uploadSlice.offset + bufferDataSize;
+    imageRegion.imageExtent = m_fontTexture->info().extent;
+    imageRegion.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    imageRegion.imageSubresource.layerCount = 1u;
+
+    VkCopyBufferToImageInfo2 imageCopy = { VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2 };
+    imageCopy.srcBuffer = uploadSlice.buffer;
+    imageCopy.dstImage = m_fontTexture->handle();
+    imageCopy.dstImageLayout = m_fontTexture->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    imageCopy.regionCount = 1;
+    imageCopy.pRegions = &imageRegion;
+
+    ctx->cmdCopyBufferToImage(DxvkCmdBuffer::InitBuffer, &imageCopy);
+
+    VkMemoryBarrier2 memoryBarrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+    memoryBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    memoryBarrier.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    memoryBarrier.dstAccessMask = m_fontBuffer->info().access;
+    memoryBarrier.dstStageMask = m_fontBuffer->info().stages;
+
+    imageBarrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+    imageBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    imageBarrier.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    imageBarrier.dstAccessMask = m_fontTexture->info().access;
+    imageBarrier.dstStageMask = m_fontTexture->info().stages;
+    imageBarrier.oldLayout = m_fontTexture->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    imageBarrier.newLayout = m_fontTexture->info().layout;
+    imageBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    imageBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    imageBarrier.image = m_fontTexture->handle();
+    imageBarrier.subresourceRange = m_fontTexture->getAvailableSubresources();
+
+    depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    depInfo.memoryBarrierCount = 1u;
+    depInfo.pMemoryBarriers = &memoryBarrier;
+    depInfo.imageMemoryBarrierCount = 1u;
+    depInfo.pImageMemoryBarriers = &imageBarrier;
+
+    ctx->cmdPipelineBarrier(DxvkCmdBuffer::InitBuffer, &depInfo);
+
+    m_fontTexture->trackLayout(m_fontTexture->getAvailableSubresources(), m_fontTexture->info().layout);
+
+    ctx->track(uploadBuffer, DxvkAccess::Read);
+    ctx->track(m_fontBuffer, DxvkAccess::Write);
+    ctx->track(m_fontTexture, DxvkAccess::Write);
   }
 
-  
-  void HudRenderer::beginLineRendering() {
-    if (m_mode != Mode::RenderLines) {
-      m_mode = Mode::RenderLines;
 
-      m_context->bindVertexBuffer(0, DxvkBufferSlice(m_vertexBuffer, offsetof(VertexBufferData, lineVertices), sizeof(HudLineVertex) * MaxLineVertexCount), sizeof(HudLineVertex));
-
-      m_context->bindShader(VK_SHADER_STAGE_VERTEX_BIT,   m_lineShaders.vert);
-      m_context->bindShader(VK_SHADER_STAGE_FRAGMENT_BIT, m_lineShaders.frag);
-      
-      static const DxvkInputAssemblyState iaState = {
-        VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
-        VK_FALSE, 0 };
-
-      static const std::array<DxvkVertexAttribute, 2> ilAttributes = {{
-        { 0, 0, VK_FORMAT_R32G32_SFLOAT,  offsetof(HudLineVertex, position) },
-        { 1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(HudLineVertex, color)    },
-      }};
-      
-      static const std::array<DxvkVertexBinding, 1> ilBindings = {{
-        { 0, 0, VK_VERTEX_INPUT_RATE_VERTEX },
-      }};
-      
-      m_context->setInputAssemblyState(iaState);
-      m_context->setInputLayout(
-        ilAttributes.size(),
-        ilAttributes.data(),
-        ilBindings.size(),
-        ilBindings.data());
-    }
-  }
-  
-
-  HudRenderer::ShaderPair HudRenderer::createTextShaders(const Rc<DxvkDevice>& device) {
-    ShaderPair result;
-
-    const SpirvCodeBuffer vsCode(hud_text_vert);
-    const SpirvCodeBuffer fsCode(hud_text_frag);
-    
-    // Two shader resources: Font texture and sampler
-    const std::array<DxvkResourceSlot, 1> fsResources = {{
-      { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_IMAGE_VIEW_TYPE_2D },
+  const DxvkPipelineLayout* HudRenderer::createPipelineLayout() {
+    static const std::array<DxvkDescriptorSetLayoutBinding, 4> bindings = {{
+      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,          1, VK_SHADER_STAGE_VERTEX_BIT   },
+      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,          1, VK_SHADER_STAGE_VERTEX_BIT   },
+      { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,    1, VK_SHADER_STAGE_VERTEX_BIT   },
+      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,           1, VK_SHADER_STAGE_FRAGMENT_BIT },
     }};
-    
-    result.vert = device->createShader(
-      VK_SHADER_STAGE_VERTEX_BIT,
-      0, nullptr, { 0x7, 0x3 }, vsCode);
-    
-    result.frag = device->createShader(
-      VK_SHADER_STAGE_FRAGMENT_BIT,
-      fsResources.size(),
-      fsResources.data(),
-      { 0x3, 0x1 },
-      fsCode);
-    
-    return result;
-  }
-  
-  
-  HudRenderer::ShaderPair HudRenderer::createLineShaders(const Rc<DxvkDevice>& device) {
-    ShaderPair result;
 
-    const SpirvCodeBuffer vsCode(hud_line_vert);
-    const SpirvCodeBuffer fsCode(hud_line_frag);
-    
-    result.vert = device->createShader(
-      VK_SHADER_STAGE_VERTEX_BIT,
-      0, nullptr, { 0x3, 0x1 }, vsCode);
-    
-    result.frag = device->createShader(
-      VK_SHADER_STAGE_FRAGMENT_BIT,
-      0, nullptr, { 0x1, 0x1 }, fsCode);
-    
-    return result;
+    return m_device->createBuiltInPipelineLayout(DxvkPipelineLayoutFlag::UsesSamplerHeap,
+      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      sizeof(HudPushConstants), bindings.size(), bindings.data());
   }
-  
-  
-  Rc<DxvkImage> HudRenderer::createFontImage(const Rc<DxvkDevice>& device) {
-    DxvkImageCreateInfo info;
-    info.type           = VK_IMAGE_TYPE_2D;
-    info.format         = VK_FORMAT_R8_UNORM;
-    info.flags          = 0;
-    info.sampleCount    = VK_SAMPLE_COUNT_1_BIT;
-    info.extent         = { g_hudFont.width, g_hudFont.height, 1 };
-    info.numLayers      = 1;
-    info.mipLevels      = 1;
-    info.usage          = VK_IMAGE_USAGE_TRANSFER_DST_BIT
-                        | VK_IMAGE_USAGE_SAMPLED_BIT;
-    info.stages         = VK_PIPELINE_STAGE_TRANSFER_BIT
-                        | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-    info.access         = VK_ACCESS_TRANSFER_WRITE_BIT
-                        | VK_ACCESS_SHADER_READ_BIT;
-    info.tiling         = VK_IMAGE_TILING_OPTIMAL;
-    info.layout         = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    
-    return device->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+
+  VkPipeline HudRenderer::createPipeline(
+    const HudPipelineKey&     key) {
+    auto vk = m_device->vkd();
+
+    HudSpecConstants specConstants = getSpecConstants(key);
+    VkSpecializationInfo specInfo = getSpecInfo(&specConstants);
+
+    VkPipelineColorBlendAttachmentState cbAttachment = { };
+    cbAttachment.blendEnable = VK_TRUE;
+    cbAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    cbAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cbAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+    cbAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    cbAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cbAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+    cbAttachment.colorWriteMask =
+      VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+      VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+
+    util::DxvkBuiltInGraphicsState state;
+    state.vs = util::DxvkBuiltInShaderStage(hud_text_vert, nullptr);
+    state.fs = util::DxvkBuiltInShaderStage(hud_text_frag, &specInfo);
+    state.colorFormats[0] = key.format;
+    state.cbAttachment = &cbAttachment;
+
+    return m_device->createBuiltInGraphicsPipeline(m_textPipelineLayout, state);
   }
-  
-  
-  Rc<DxvkImageView> HudRenderer::createFontView(const Rc<DxvkDevice>& device) {
-    DxvkImageViewCreateInfo info;
-    info.type           = VK_IMAGE_VIEW_TYPE_2D;
-    info.format         = m_fontImage->info().format;
-    info.usage          = VK_IMAGE_USAGE_SAMPLED_BIT;
-    info.aspect         = VK_IMAGE_ASPECT_COLOR_BIT;
-    info.minLevel       = 0;
-    info.numLevels      = 1;
-    info.minLayer       = 0;
-    info.numLayers      = 1;
-    
-    return device->createImageView(m_fontImage, info);
+
+
+  VkPipeline HudRenderer::getPipeline(
+    const HudPipelineKey&     key) {
+    auto entry = m_textPipelines.find(key);
+
+    if (entry != m_textPipelines.end())
+      return entry->second;
+
+    VkPipeline pipeline = createPipeline(key);
+    m_textPipelines.insert({ key, pipeline });
+    return pipeline;
   }
-  
-  
-  Rc<DxvkSampler> HudRenderer::createFontSampler(const Rc<DxvkDevice>& device) {
-    DxvkSamplerCreateInfo info;
-    info.magFilter      = VK_FILTER_LINEAR;
-    info.minFilter      = VK_FILTER_LINEAR;
-    info.mipmapMode     = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    info.mipmapLodBias  = 0.0f;
-    info.mipmapLodMin   = 0.0f;
-    info.mipmapLodMax   = 0.0f;
-    info.useAnisotropy  = VK_FALSE;
-    info.maxAnisotropy  = 1.0f;
-    info.addressModeU   = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    info.addressModeV   = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    info.addressModeW   = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    info.compareToDepth = VK_FALSE;
-    info.compareOp      = VK_COMPARE_OP_NEVER;
-    info.borderColor    = VkClearColorValue();
-    info.usePixelCoord  = VK_TRUE;
-    
-    return device->createSampler(info);
-  }
-  
-  
-  Rc<DxvkBuffer> HudRenderer::createVertexBuffer(const Rc<DxvkDevice>& device) {
-    DxvkBufferCreateInfo info;
-    info.size           = sizeof(VertexBufferData);
-    info.usage          = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-    info.stages         = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
-    info.access         = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
-    
-    return device->createBuffer(info,
-      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-  }
-  
-  
-  void HudRenderer::initFontTexture(
-    const Rc<DxvkDevice>&  device) {
-    Rc<DxvkContext> context = device->createContext();
-    
-    context->beginRecording(
-      device->createCommandList());
-    
-    context->uploadImage(m_fontImage,
-      VkImageSubresourceLayers {
-        VK_IMAGE_ASPECT_COLOR_BIT,
-        0, 0, 1 },
-      g_hudFont.texture,
-      g_hudFont.width,
-      g_hudFont.width * g_hudFont.height);
-    
-    device->submitCommandList(
-      context->endRecording(),
-      VK_NULL_HANDLE,
-      VK_NULL_HANDLE);
-    
-    context->trimStagingBuffers();
-  }
-  
-  
-  void HudRenderer::initCharMap() {
-    std::fill(m_charMap.begin(), m_charMap.end(), 0);
-    
-    for (uint32_t i = 0; i < g_hudFont.charCount; i++)
-      m_charMap.at(g_hudFont.glyphs[i].codePoint) = i;
-  }
-  
+
 }

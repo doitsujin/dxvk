@@ -9,18 +9,39 @@ dxgi_src = [
   'dxgi_monitor.cpp',
   'dxgi_options.cpp',
   'dxgi_output.cpp',
+  'dxgi_surface.cpp',
   'dxgi_swapchain.cpp',
 ]
 
-dxgi_dll = shared_library('dxgi'+dll_ext, dxgi_src, dxgi_res,
-  name_prefix         : '',
-  dependencies        : [ dxvk_dep ],
+dxgi_ld_args      = []
+dxgi_link_depends = []
+dxgi_extra_dep    = []
+
+if platform == 'windows'
+  dxgi_extra_dep    += [ cpp.find_library('version') ]
+else
+  dxgi_ld_args      += [ '-Wl,--version-script', join_paths(meson.current_source_dir(), 'dxgi.sym') ]
+  dxgi_link_depends += files('dxgi.sym')
+endif
+
+dxgi_dll = shared_library(dxvk_name_prefix+'dxgi', dxgi_src, dxgi_res,
+  dependencies        : [ dxvk_dep, dxgi_extra_dep ],
   include_directories : dxvk_include_path,
   install             : true,
   vs_module_defs      : 'dxgi'+def_spec_ext,
-  objects             : not dxvk_msvc ? 'dxgi'+def_spec_ext : [],
-  override_options    : ['cpp_std='+dxvk_cpp_std])
+  link_args           : dxgi_ld_args,
+  link_depends        : [ dxgi_link_depends ],
+  kwargs              : dxvk_so_version,
+)
 
 dxgi_dep = declare_dependency(
   link_with           : [ dxgi_dll ],
-  include_directories : [ dxvk_include_path ])
+  include_directories : [ dxvk_include_path ],
+)
+
+if platform != 'windows'
+  pkg.generate(dxgi_dll,
+    filebase: dxvk_pkg_prefix + 'dxgi',
+    subdirs:  'dxvk',
+  )
+endif

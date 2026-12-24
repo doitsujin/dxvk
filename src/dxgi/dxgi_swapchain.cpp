@@ -1,49 +1,60 @@
-/* GCC 13+/libstdc++ no longer transitively pulls in <utility> through
- * the other STL headers used in this translation unit.  The std::move,
- * std::forward, and std::swap calls below would fail to compile against
- * a strict modern libstdc++ without an explicit include here.  This
- * applies to the dxvk 1.7.2 source tree built against post-bullseye
- * toolchains. */
-#include <utility>
-
 #include "dxgi_factory.h"
 #include "dxgi_output.h"
 #include "dxgi_swapchain.h"
+
+#include "../util/util_misc.h"
+
+#include <d3d12.h>
+
 namespace dxvk {
   
   DxgiSwapChain::DxgiSwapChain(
-          IDXGIFactory*               pFactory,
+          DxgiFactory*                pFactory,
           IDXGIVkSwapChain*           pPresenter,
           HWND                        hWnd,
     const DXGI_SWAP_CHAIN_DESC1*      pDesc,
-    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*  pFullscreenDesc)
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*  pFullscreenDesc,
+          IUnknown*                   pDevice)
   : m_factory   (pFactory),
     m_window    (hWnd),
     m_desc      (*pDesc),
     m_descFs    (*pFullscreenDesc),
+    m_presentId (0u),
     m_presenter (pPresenter),
-    m_monitor   (nullptr) {
-    // Initialize frame statistics
-    m_stats.PresentCount         = 0;
-    m_stats.PresentRefreshCount  = 0;
-    m_stats.SyncRefreshCount     = 0;
-    m_stats.SyncQPCTime.QuadPart = 0;
-    m_stats.SyncGPUTime.QuadPart = 0;
-    
+    m_monitor   (wsi::getWindowMonitor(m_window)),
+    m_is_d3d12(SUCCEEDED(pDevice->QueryInterface(__uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&Com<ID3D12CommandQueue>())))),
+    m_destructionNotifier(this) {
+
     if (FAILED(m_presenter->GetAdapter(__uuidof(IDXGIAdapter), reinterpret_cast<void**>(&m_adapter))))
       throw DxvkError("DXGI: Failed to get adapter for present device");
-    
+
+    // Query updated interface versions from presenter, this
+    // may fail e.g. with older vkd3d-proton builds.
+    m_presenter->QueryInterface(__uuidof(IDXGIVkSwapChain1), reinterpret_cast<void**>(&m_presenter1));
+    m_presenter->QueryInterface(__uuidof(IDXGIVkSwapChain2), reinterpret_cast<void**>(&m_presenter2));
+    m_presenter->QueryInterface(__uuidof(IDXGIVkSwapChain3), reinterpret_cast<void**>(&m_presenter3));
+
+    m_frameRateOption = m_factory->GetOptions()->maxFrameRate;
+
     // Query monitor info form DXVK's DXGI factory, if available
     m_factory->QueryInterface(__uuidof(IDXGIVkMonitorInfo), reinterpret_cast<void**>(&m_monitorInfo));
     
     // Apply initial window mode and fullscreen state
     if (!m_descFs.Windowed && FAILED(EnterFullscreenMode(nullptr)))
-      throw DxvkError("DXGI: Failed to set initial fullscreen state");
+    {
+      Logger::warn("DXGI: EnterFullscreenMode failed. Creating a windowed swapchain instead.");
+      m_descFs.Windowed = TRUE;
+    }
+
+    // Ensure that RGBA16 swap chains are scRGB if supported
+    UpdateSourceSize(m_desc.Width, m_desc.Height);
+    UpdateColorSpace(m_desc.Format, m_colorSpace);
   }
   
   
   DxgiSwapChain::~DxgiSwapChain() {
-    RestoreDisplayMode(m_monitor);
+    if (!m_descFs.Windowed)
+      RestoreDisplayMode(m_monitor);
 
     // Decouple swap chain from monitor if necessary
     DXGI_VK_MONITOR_DATA* monitorInfo = nullptr;
@@ -74,9 +85,17 @@ namespace dxvk {
       *ppvObject = ref(this);
       return S_OK;
     }
+
+    if (riid == __uuidof(ID3DDestructionNotifier)) {
+      *ppvObject = ref(&m_destructionNotifier);
+      return S_OK;
+    }
     
-    Logger::warn("DxgiSwapChain::QueryInterface: Unknown interface query");
-    Logger::warn(str::format(riid));
+    if (logQueryInterfaceError(__uuidof(IDXGISwapChain), riid)) {
+      Logger::warn("DxgiSwapChain::QueryInterface: Unknown interface query");
+      Logger::warn(str::format(riid));
+    }
+
     return E_NOINTERFACE;
   }
   
@@ -104,23 +123,22 @@ namespace dxvk {
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::GetContainingOutput(IDXGIOutput** ppOutput) {
     InitReturnPtr(ppOutput);
     
-    if (!IsWindow(m_window))
+    if (!wsi::isWindow(m_window))
       return DXGI_ERROR_INVALID_CALL;
     
-    if (m_target != nullptr) {
-      *ppOutput = m_target.ref();
-      return S_OK;
+    Com<IDXGIOutput1> output;
+
+    if (m_target == nullptr) {
+      HRESULT hr = GetOutputFromMonitor(wsi::getWindowMonitor(m_window), &output);
+
+      if (FAILED(hr))
+        return hr;
+    } else {
+      output = m_target;
     }
 
-    RECT windowRect = { 0, 0, 0, 0 };
-    ::GetWindowRect(m_window, &windowRect);
-    
-    HMONITOR monitor = ::MonitorFromPoint(
-      { (windowRect.left + windowRect.right) / 2,
-        (windowRect.top + windowRect.bottom) / 2 },
-      MONITOR_DEFAULTTOPRIMARY);
-    
-    return GetOutputFromMonitor(monitor, ppOutput);
+    *ppOutput = output.ref();
+    return S_OK;
   }
   
   
@@ -156,15 +174,21 @@ namespace dxvk {
   
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::GetBackgroundColor(
           DXGI_RGBA*                pColor) {
-    Logger::err("DxgiSwapChain::GetBackgroundColor: Not implemented");
-    return E_NOTIMPL;
+    if (!pColor)
+      return E_INVALIDARG;
+
+    *pColor = m_backgroundColor;
+    return S_OK;
   }
   
   
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::GetRotation(
           DXGI_MODE_ROTATION*       pRotation) {
-    Logger::err("DxgiSwapChain::GetRotation: Not implemented");
-    return E_NOTIMPL;
+    if (!pRotation)
+      return E_INVALIDARG;
+
+    *pRotation = m_rotation;
+    return S_OK;
   }
   
   
@@ -178,11 +202,62 @@ namespace dxvk {
   
   
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::GetFrameStatistics(DXGI_FRAME_STATISTICS* pStats) {
-    if (pStats == nullptr)
+    std::lock_guard<dxvk::recursive_mutex> lock(m_lockWindow);
+
+    if (!pStats)
       return E_INVALIDARG;
-    
-    *pStats = m_stats;
-    return S_OK;
+
+    static bool s_errorShown = false;
+
+    if (!std::exchange(s_errorShown, true))
+      Logger::warn("DxgiSwapChain::GetFrameStatistics: Frame statistics may be inaccurate");
+
+    // Populate frame statistics with local present count and current time
+    auto t1Counter = dxvk::high_resolution_clock::get_counter();
+
+    DXGI_VK_FRAME_STATISTICS frameStatistics = { };
+    frameStatistics.PresentCount = m_presentId;
+    frameStatistics.PresentQPCTime = t1Counter;
+
+    if (m_presenter1 != nullptr)
+      m_presenter1->GetFrameStatistics(&frameStatistics);
+
+    // Fill in actual DXGI statistics, using monitor data to help compute
+    // vblank counts if possible. This is not fully accurate, especially on
+    // displays with variable refresh rates, but it's the best we can do.
+    DXGI_VK_MONITOR_DATA* monitorData = nullptr;
+
+    pStats->PresentCount          = frameStatistics.PresentCount;
+    pStats->PresentRefreshCount   = 0;
+    pStats->SyncRefreshCount      = 0;
+    pStats->SyncQPCTime.QuadPart  = frameStatistics.PresentQPCTime;
+    pStats->SyncGPUTime.QuadPart  = 0;
+
+    if (SUCCEEDED(AcquireMonitorData(m_monitor, &monitorData))) {
+      auto refreshPeriod = computeRefreshPeriod(
+        monitorData->LastMode.RefreshRate.Numerator,
+        monitorData->LastMode.RefreshRate.Denominator);
+
+      auto t0 = dxvk::high_resolution_clock::get_time_from_counter(monitorData->FrameStats.SyncQPCTime.QuadPart);
+      auto t1 = dxvk::high_resolution_clock::get_time_from_counter(t1Counter);
+      auto t2 = dxvk::high_resolution_clock::get_time_from_counter(frameStatistics.PresentQPCTime);
+
+      pStats->PresentRefreshCount = m_presenter1 != nullptr
+        ? monitorData->FrameStats.SyncRefreshCount + computeRefreshCount(t0, t2, refreshPeriod)
+        : monitorData->FrameStats.PresentRefreshCount;
+      pStats->SyncRefreshCount = monitorData->FrameStats.SyncRefreshCount + computeRefreshCount(t0, t1, refreshPeriod);
+
+      ReleaseMonitorData();
+    }
+
+    // Docs say that DISJOINT is returned on the first call and around
+    // mode changes. Just make this swap chain state for now.
+    HRESULT hr = S_OK;
+
+    if (std::exchange(m_frameStatisticsDisjoint, false))
+      hr = DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
+
+    return hr;
   }
   
   
@@ -190,7 +265,9 @@ namespace dxvk {
           BOOL*         pFullscreen,
           IDXGIOutput** ppTarget) {
     HRESULT hr = S_OK;
-    
+
+    if (!m_is_d3d12 && !m_descFs.Windowed && wsi::isOccluded(m_window))
+      SetFullscreenState(FALSE, nullptr);
     if (pFullscreen != nullptr)
       *pFullscreen = !m_descFs.Windowed;
     
@@ -234,8 +311,13 @@ namespace dxvk {
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::GetLastPresentCount(UINT* pLastPresentCount) {
     if (pLastPresentCount == nullptr)
       return E_INVALIDARG;
-    
-    *pLastPresentCount = m_stats.PresentCount;
+
+    UINT64 presentId = m_presentId;
+
+    if (m_presenter1 != nullptr)
+      m_presenter1->GetLastPresentCount(&presentId);
+
+    *pLastPresentCount = UINT(presentId);
     return S_OK;
   }
   
@@ -248,64 +330,92 @@ namespace dxvk {
   
   
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::Present(UINT SyncInterval, UINT Flags) {
-    return Present1(SyncInterval, Flags, nullptr);
+    return PresentBase(SyncInterval, Flags, nullptr);
   }
-  
-  
+
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::Present1(
           UINT                      SyncInterval,
           UINT                      PresentFlags,
     const DXGI_PRESENT_PARAMETERS*  pPresentParameters) {
-    if (!IsWindow(m_window))
-      return DXGI_ERROR_INVALID_CALL;
-    
+
+    return PresentBase(SyncInterval, PresentFlags, pPresentParameters);
+  }
+
+  HRESULT STDMETHODCALLTYPE DxgiSwapChain::PresentBase(
+          UINT                      SyncInterval,
+          UINT                      PresentFlags,
+    const DXGI_PRESENT_PARAMETERS*  pPresentParameters) {
     if (SyncInterval > 4)
       return DXGI_ERROR_INVALID_CALL;
 
-    std::lock_guard<std::recursive_mutex> lockWin(m_lockWindow);
-    std::lock_guard<std::mutex> lockBuf(m_lockBuffer);
+    if ((m_desc.SwapEffect == DXGI_SWAP_EFFECT_DISCARD || m_desc.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL) && wsi::isMinimized(m_window))
+      return DXGI_STATUS_OCCLUDED;
+    bool occluded = !m_descFs.Windowed && wsi::isOccluded(m_window) && !wsi::isMinimized(m_window);
 
-    try {
-      return m_presenter->Present(SyncInterval, PresentFlags, nullptr);
-    } catch (const DxvkError& err) {
-      Logger::err(err.message());
-      return DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+    auto options = m_factory->GetOptions();
+
+    if (options->syncInterval >= 0)
+      SyncInterval = options->syncInterval;
+
+    UpdateGlobalHDRState();
+
+    if (!(PresentFlags & DXGI_PRESENT_TEST))
+      UpdateTargetFrameRate(SyncInterval);
+
+    std::lock_guard<dxvk::recursive_mutex> lockWin(m_lockWindow);
+    HRESULT hr = S_OK;
+
+    if (wsi::isWindow(m_window) || !m_window) {
+      std::lock_guard<dxvk::mutex> lockBuf(m_lockBuffer);
+      hr = m_presenter->Present(SyncInterval, PresentFlags, pPresentParameters);
     }
+
+    if (PresentFlags & DXGI_PRESENT_TEST)
+      return hr == S_OK && occluded ? DXGI_STATUS_OCCLUDED : hr;
+
+    if (hr == S_OK) {
+
+      m_presentId += 1;
+
+      // Update monitor frame statistics. This is not consistent with swap chain
+      // frame statistics at all, but we want to ensure that all presents become
+      // visible to the IDXGIOutput in case applications rely on that behaviour.
+      DXGI_VK_MONITOR_DATA* monitorData = nullptr;
+
+      if (SUCCEEDED(AcquireMonitorData(m_monitor, &monitorData))) {
+        auto refreshPeriod = computeRefreshPeriod(
+          monitorData->LastMode.RefreshRate.Numerator,
+          monitorData->LastMode.RefreshRate.Denominator);
+
+        auto t0 = dxvk::high_resolution_clock::get_time_from_counter(monitorData->FrameStats.SyncQPCTime.QuadPart);
+        auto t1 = dxvk::high_resolution_clock::now();
+
+        monitorData->FrameStats.PresentCount += 1;
+        monitorData->FrameStats.PresentRefreshCount = monitorData->FrameStats.SyncRefreshCount + computeRefreshCount(t0, t1, refreshPeriod);
+        ReleaseMonitorData();
+      }
+      if (occluded) {
+        if (!(PresentFlags & DXGI_PRESENT_TEST))
+          SetFullscreenState(FALSE, nullptr);
+        hr = DXGI_STATUS_OCCLUDED;
+      }
+    }
+
+    return hr;
   }
   
   
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::ResizeBuffers(
-          UINT        BufferCount,
-          UINT        Width,
-          UINT        Height,
-          DXGI_FORMAT NewFormat,
-          UINT        SwapChainFlags) {
-    if (!IsWindow(m_window))
-      return DXGI_ERROR_INVALID_CALL;
-
-    constexpr UINT PreserveFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-
-    if ((m_desc.Flags & PreserveFlags) != (SwapChainFlags & PreserveFlags))
-      return DXGI_ERROR_INVALID_CALL;
-    
-    std::lock_guard<std::mutex> lock(m_lockBuffer);
-    m_desc.Width  = Width;
-    m_desc.Height = Height;
-    
-    GetWindowClientSize(m_window,
-      m_desc.Width  ? nullptr : &m_desc.Width,
-      m_desc.Height ? nullptr : &m_desc.Height);
-    
-    if (BufferCount != 0)
-      m_desc.BufferCount = BufferCount;
-    
-    if (NewFormat != DXGI_FORMAT_UNKNOWN)
-      m_desc.Format = NewFormat;
-    
-    return m_presenter->ChangeProperties(&m_desc);
+          UINT                      BufferCount,
+          UINT                      Width,
+          UINT                      Height,
+          DXGI_FORMAT               NewFormat,
+          UINT                      SwapChainFlags) {
+    return ResizeBuffers1(BufferCount, Width, Height,
+      NewFormat, SwapChainFlags, nullptr, nullptr);
   }
-  
-  
+
+
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::ResizeBuffers1(
           UINT                      BufferCount,
           UINT                      Width,
@@ -314,68 +424,96 @@ namespace dxvk {
           UINT                      SwapChainFlags,
     const UINT*                     pCreationNodeMask,
           IUnknown* const*          ppPresentQueue) {
-    static bool s_errorShown = false;
+    if (m_window && !wsi::isWindow(m_window))
+      return DXGI_ERROR_INVALID_CALL;
 
-    if (!std::exchange(s_errorShown, true))
-      Logger::warn("DxgiSwapChain::ResizeBuffers1: Stub");
+    constexpr UINT PreserveFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
-    return ResizeBuffers(BufferCount,
-      Width, Height, Format, SwapChainFlags);
+    if ((m_desc.Flags & PreserveFlags) != (SwapChainFlags & PreserveFlags))
+      return DXGI_ERROR_INVALID_CALL;
+    
+    std::lock_guard<dxvk::mutex> lock(m_lockBuffer);
+    m_desc.Width  = Width;
+    m_desc.Height = Height;
+    m_desc.Flags  = SwapChainFlags;
+    
+    if (m_window) {
+      wsi::getWindowSize(m_window,
+        m_desc.Width  ? nullptr : &m_desc.Width,
+        m_desc.Height ? nullptr : &m_desc.Height);
+    }
+    
+    if (BufferCount != 0)
+      m_desc.BufferCount = BufferCount;
+    
+    if (Format != DXGI_FORMAT_UNKNOWN)
+      m_desc.Format = Format;
+    
+    HRESULT hr = m_presenter->ChangeProperties(&m_desc, pCreationNodeMask, ppPresentQueue);
+
+    if (FAILED(hr))
+      return hr;
+
+    UpdateSourceSize(m_desc.Width, m_desc.Height);
+    UpdateColorSpace(m_desc.Format, m_colorSpace);
+    return hr;
   }
 
 
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::ResizeTarget(const DXGI_MODE_DESC* pNewTargetParameters) {
-    std::lock_guard<std::recursive_mutex> lock(m_lockWindow);
+    std::lock_guard<dxvk::recursive_mutex> lock(m_lockWindow);
 
-    if (pNewTargetParameters == nullptr)
+    if (!pNewTargetParameters)
       return DXGI_ERROR_INVALID_CALL;
     
-    if (!IsWindow(m_window))
+    if (!wsi::isWindow(m_window))
       return DXGI_ERROR_INVALID_CALL;
+
+    // Promote display mode
+    DXGI_MODE_DESC1 newDisplayMode = { };
+    newDisplayMode.Width = pNewTargetParameters->Width;
+    newDisplayMode.Height = pNewTargetParameters->Height;
+    newDisplayMode.RefreshRate = pNewTargetParameters->RefreshRate;
+    newDisplayMode.Format = pNewTargetParameters->Format;
+    newDisplayMode.ScanlineOrdering = pNewTargetParameters->ScanlineOrdering;
+    newDisplayMode.Scaling = pNewTargetParameters->Scaling;
 
     // Update the swap chain description
-    if (pNewTargetParameters->RefreshRate.Numerator != 0)
-      m_descFs.RefreshRate = pNewTargetParameters->RefreshRate;
+    if (newDisplayMode.RefreshRate.Numerator != 0)
+      m_descFs.RefreshRate = newDisplayMode.RefreshRate;
     
-    m_descFs.ScanlineOrdering = pNewTargetParameters->ScanlineOrdering;
-    m_descFs.Scaling          = pNewTargetParameters->Scaling;
+    m_descFs.ScanlineOrdering = newDisplayMode.ScanlineOrdering;
+    m_descFs.Scaling          = newDisplayMode.Scaling;
     
     if (m_descFs.Windowed) {
-      // Adjust window position and size
-      RECT newRect = { 0, 0, 0, 0 };
-      RECT oldRect = { 0, 0, 0, 0 };
-      
-      ::GetWindowRect(m_window, &oldRect);
-      ::SetRect(&newRect, 0, 0, pNewTargetParameters->Width, pNewTargetParameters->Height);
-      ::AdjustWindowRectEx(&newRect,
-        ::GetWindowLongW(m_window, GWL_STYLE), FALSE,
-        ::GetWindowLongW(m_window, GWL_EXSTYLE));
-      ::SetRect(&newRect, 0, 0, newRect.right - newRect.left, newRect.bottom - newRect.top);
-      ::OffsetRect(&newRect, oldRect.left, oldRect.top);    
-      ::MoveWindow(m_window, newRect.left, newRect.top,
-          newRect.right - newRect.left, newRect.bottom - newRect.top, TRUE);
+      wsi::resizeWindow(
+        m_window, &m_windowState,
+        newDisplayMode.Width,
+        newDisplayMode.Height);
     } else {
-      Com<IDXGIOutput> output;
+      Com<IDXGIOutput1> output;
       
       if (FAILED(GetOutputFromMonitor(m_monitor, &output))) {
         Logger::err("DXGI: ResizeTarget: Failed to query containing output");
         return E_FAIL;
       }
-      
-      // If the swap chain allows it, change the display mode
-      if (m_desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH)
-        ChangeDisplayMode(output.ptr(), pNewTargetParameters);
-      
-      // Resize and reposition the window to 
-      DXGI_OUTPUT_DESC desc;
-      output->GetDesc(&desc);
-      
-      RECT newRect = desc.DesktopCoordinates;
-      
-      ::MoveWindow(m_window, newRect.left, newRect.top,
-          newRect.right - newRect.left, newRect.bottom - newRect.top, TRUE);
+
+      RECT bounds = { };
+      wsi::getDesktopCoordinates(m_monitor, &bounds);
+
+      uint32_t width = 0u;
+      uint32_t height = 0u;
+
+      wsi::getWindowSize(m_window, &width, &height);
+
+      // Window bounds were changed behind our back, update saved state
+      if (uint32_t(bounds.right - bounds.left) != width || uint32_t(bounds.bottom - bounds.top) != height)
+        wsi::saveWindowState(m_window, &m_windowState, false);
+
+      ChangeDisplayMode(output.ptr(), &newDisplayMode);
+      wsi::updateFullscreenWindow(m_monitor, m_window, false);
     }
-    
+
     return S_OK;
   }
   
@@ -383,13 +521,28 @@ namespace dxvk {
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::SetFullscreenState(
           BOOL          Fullscreen,
           IDXGIOutput*  pTarget) {
-    std::lock_guard<std::recursive_mutex> lock(m_lockWindow);
+    std::lock_guard<dxvk::recursive_mutex> lock(m_lockWindow);
 
     if (!Fullscreen && pTarget)
       return DXGI_ERROR_INVALID_CALL;
 
+    Com<IDXGIOutput1> target;
+
+    if (pTarget) {
+      DXGI_OUTPUT_DESC desc;
+
+      pTarget->QueryInterface(IID_PPV_ARGS(&target));
+      target->GetDesc(&desc);
+
+      if (!m_descFs.Windowed && Fullscreen && m_monitor != desc.Monitor) {
+        HRESULT hr = this->LeaveFullscreenMode();
+        if (FAILED(hr))
+          return hr;
+      }
+    }
+
     if (m_descFs.Windowed && Fullscreen)
-      return this->EnterFullscreenMode(pTarget);
+      return this->EnterFullscreenMode(target.ptr());
     else if (!m_descFs.Windowed && !Fullscreen)
       return this->LeaveFullscreenMode();
     
@@ -399,15 +552,29 @@ namespace dxvk {
   
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::SetBackgroundColor(
     const DXGI_RGBA*                pColor) {
-    Logger::err("DxgiSwapChain::SetBackgroundColor: Not implemented");
-    return E_NOTIMPL;
+    if (!pColor)
+      return E_INVALIDARG;
+
+    m_backgroundColor = *pColor;
+
+    if (!m_presenter3)
+      return S_OK;
+
+    return m_presenter3->SetBackgroundColor(pColor);
   }
   
   
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::SetRotation(
           DXGI_MODE_ROTATION        Rotation) {
-    Logger::err("DxgiSwapChain::SetRotation: Not implemented");
-    return E_NOTIMPL;
+    if (Rotation == DXGI_MODE_ROTATION_UNSPECIFIED || Rotation > DXGI_MODE_ROTATION_ROTATE270)
+      return E_INVALIDARG;
+
+    m_rotation = Rotation;
+
+    if (!m_presenter3)
+      return Rotation == DXGI_MODE_ROTATION_IDENTITY ? S_OK : E_NOTIMPL;
+
+    return m_presenter3->SetRotation(Rotation);
   }
   
   
@@ -432,7 +599,7 @@ namespace dxvk {
     if (!(m_desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
       return DXGI_ERROR_INVALID_CALL;
 
-    std::lock_guard<std::recursive_mutex> lock(m_lockWindow);
+    std::lock_guard<dxvk::recursive_mutex> lock(m_lockWindow);
     *pMaxLatency = m_presenter->GetFrameLatency();
     return S_OK;
   }
@@ -441,9 +608,8 @@ namespace dxvk {
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::GetSourceSize(
           UINT*                     pWidth,
           UINT*                     pHeight) {
-    // TODO implement properly once supported
-    if (pWidth)  *pWidth  = m_desc.Width;
-    if (pHeight) *pHeight = m_desc.Height;
+    if (pWidth)  *pWidth  = m_sourceSize.width;
+    if (pHeight) *pHeight = m_sourceSize.height;
     return S_OK;
   }
 
@@ -461,7 +627,7 @@ namespace dxvk {
     if (!(m_desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
       return DXGI_ERROR_INVALID_CALL;
 
-    std::lock_guard<std::recursive_mutex> lock(m_lockWindow);
+    std::lock_guard<dxvk::recursive_mutex> lock(m_lockWindow);
     return m_presenter->SetFrameLatency(MaxLatency);
   }
 
@@ -473,43 +639,43 @@ namespace dxvk {
      || Height == 0 || Height > m_desc.Height)
       return E_INVALIDARG;
 
-    RECT region;
-    region.left   = 0;
-    region.top    = 0;
-    region.right  = Width;
-    region.bottom = Height;
-    return m_presenter->SetPresentRegion(&region);
+    std::lock_guard<dxvk::mutex> lock(m_lockBuffer);
+    return UpdateSourceSize(Width, Height);
   }
-  
+
 
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::CheckColorSpaceSupport(
           DXGI_COLOR_SPACE_TYPE           ColorSpace,
           UINT*                           pColorSpaceSupport) {
     if (!pColorSpaceSupport)
       return E_INVALIDARG;
-    
-    UINT supportFlags = 0;
 
-    if (ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
-      supportFlags |= DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT;
+    std::lock_guard<dxvk::mutex> lock(m_lockBuffer);
 
-    *pColorSpaceSupport = supportFlags;
+    if (ValidateColorSpaceSupport(m_desc.Format, ColorSpace))
+      *pColorSpaceSupport = DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT;
+    else
+      *pColorSpaceSupport = 0;
+
     return S_OK;
   }
 
 
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace) {
-    UINT support = 0;
+    std::lock_guard<dxvk::mutex> lock(m_lockBuffer);
 
-    HRESULT hr = CheckColorSpaceSupport(ColorSpace, &support);
-
-    if (FAILED(hr))
-      return hr;
-
-    if (!support)
+    if (!ValidateColorSpaceSupport(m_desc.Format, ColorSpace))
       return E_INVALIDARG;
 
-    return S_OK;
+    // Write back color space if setting it up succeeded. This way, we preserve
+    // the current color space even if the swap chain temporarily switches to a
+    // back buffer format which does not support it.
+    HRESULT hr = UpdateColorSpace(m_desc.Format, ColorSpace);
+
+    if (SUCCEEDED(hr))
+      m_colorSpace = ColorSpace;
+
+    return hr;
   }
 
   
@@ -520,91 +686,100 @@ namespace dxvk {
     if (Size && !pMetaData)
       return E_INVALIDARG;
 
+    DXGI_VK_HDR_METADATA metadata = { Type };
+
     switch (Type) {
       case DXGI_HDR_METADATA_TYPE_NONE:
-        return S_OK;
+        break;
 
       case DXGI_HDR_METADATA_TYPE_HDR10:
         if (Size != sizeof(DXGI_HDR_METADATA_HDR10))
           return E_INVALIDARG;
 
-        // For some reason this always seems to succeed on Windows
-        Logger::warn("DXGI: HDR not supported");
-        return S_OK;
+        metadata.HDR10 = *static_cast<const DXGI_HDR_METADATA_HDR10*>(pMetaData);
+        break;
 
       default:
-        Logger::err(str::format("DXGI: Invalid HDR metadata type: ", Type));
+        Logger::err(str::format("DXGI: Unsupported HDR metadata type: ", Type));
         return E_INVALIDARG;
     }
+
+    std::lock_guard<dxvk::mutex> lock(m_lockBuffer);
+    return m_presenter->SetHDRMetaData(&metadata);
   }
   
   
   HRESULT STDMETHODCALLTYPE DxgiSwapChain::SetGammaControl(
           UINT                      NumPoints,
     const DXGI_RGB*                 pGammaCurve) {
-    std::lock_guard<std::mutex> lockBuf(m_lockBuffer);
+    std::lock_guard<dxvk::mutex> lockBuf(m_lockBuffer);
     return m_presenter->SetGammaControl(NumPoints, pGammaCurve);
   }
 
 
-  HRESULT DxgiSwapChain::EnterFullscreenMode(IDXGIOutput* pTarget) {
-    Com<IDXGIOutput> output = pTarget;
+  HRESULT DxgiSwapChain::EnterFullscreenMode(IDXGIOutput1* pTarget) {
+    if (m_ModeChangeInProgress) {
+      Logger::warn("Nested EnterFullscreenMode");
+      return DXGI_STATUS_MODE_CHANGE_IN_PROGRESS;
+    }
+    scoped_bool in_progress(m_ModeChangeInProgress);
 
-    if (!IsWindow(m_window))
+    Com<IDXGIOutput1> output = pTarget;
+
+    if (!wsi::isWindow(m_window))
       return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+
+    if (!(m_descFs.ScanlineOrdering >= DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED
+     && m_descFs.ScanlineOrdering <= DXGI_MODE_SCANLINE_ORDER_LOWER_FIELD_FIRST))
+    {
+      Logger::err(str::format("DXGI: EnterFullscreenMode: Invalid scanline order ", m_descFs.ScanlineOrdering));
+      return DXGI_ERROR_INVALID_CALL;
+    }
+
+    if (!(m_descFs.Scaling >= DXGI_MODE_SCALING_UNSPECIFIED
+     && m_descFs.Scaling <= DXGI_MODE_SCALING_STRETCHED))
+    {
+      Logger::err(str::format("DXGI: EnterFullscreenMode: Invalid scaling ", m_descFs.Scaling));
+      return DXGI_ERROR_INVALID_CALL;
+    }
     
     if (output == nullptr) {
-      if (FAILED(GetContainingOutput(&output))) {
+      if (FAILED(GetOutputFromMonitor(wsi::getWindowMonitor(m_window), &output))) {
         Logger::err("DXGI: EnterFullscreenMode: Cannot query containing output");
         return E_FAIL;
       }
     }
+
+    DXGI_MODE_DESC1 displayMode = { };
+    displayMode.Width            = m_desc.Width;
+    displayMode.Height           = m_desc.Height;
+    displayMode.RefreshRate      = m_descFs.RefreshRate;
+    displayMode.Format           = m_desc.Format;
+    // Ignore these two, games usually use them wrong and we don't
+    // support any scaling modes except UNSPECIFIED anyway.
+    displayMode.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
+    displayMode.Scaling          = DXGI_MODE_SCALING_UNSPECIFIED;
     
-    // Find a display mode that matches what we need
-    ::GetWindowRect(m_window, &m_windowState.rect);
-    
-    if (m_desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH) {
-      DXGI_MODE_DESC displayMode;
-      displayMode.Width            = m_desc.Width;
-      displayMode.Height           = m_desc.Height;
-      displayMode.RefreshRate      = m_descFs.RefreshRate;
-      displayMode.Format           = m_desc.Format;
-      // Ignore these two, games usually use them wrong and we don't
-      // support any scaling modes except UNSPECIFIED anyway.
-      displayMode.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
-      displayMode.Scaling          = DXGI_MODE_SCALING_UNSPECIFIED;
-      
-      if (FAILED(ChangeDisplayMode(output.ptr(), &displayMode))) {
-        Logger::err("DXGI: EnterFullscreenMode: Failed to change display mode");
-        return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
-      }
+    if (FAILED(ChangeDisplayMode(output.ptr(), &displayMode))) {
+      Logger::err("DXGI: EnterFullscreenMode: Failed to change display mode");
+      return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
     }
     
     // Update swap chain description
     m_descFs.Windowed = FALSE;
     
-    // Change the window flags to remove the decoration etc.
-    LONG style   = ::GetWindowLongW(m_window, GWL_STYLE);
-    LONG exstyle = ::GetWindowLongW(m_window, GWL_EXSTYLE);
-    
-    m_windowState.style = style;
-    m_windowState.exstyle = exstyle;
-    
-    style   &= ~WS_OVERLAPPEDWINDOW;
-    exstyle &= ~WS_EX_OVERLAPPEDWINDOW;
-    
-    ::SetWindowLongW(m_window, GWL_STYLE, style);
-    ::SetWindowLongW(m_window, GWL_EXSTYLE, exstyle);
-    
     // Move the window so that it covers the entire output
+    bool modeSwitch = (m_desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH) != 0u;
+
     DXGI_OUTPUT_DESC desc;
     output->GetDesc(&desc);
-    
-    const RECT rect = desc.DesktopCoordinates;
-    
-    ::SetWindowPos(m_window, HWND_TOPMOST,
-      rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
-      SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+
+    wsi::saveWindowState(m_window, &m_windowState, true);
+
+    if (!wsi::enterFullscreenMode(desc.Monitor, m_window, &m_windowState, modeSwitch)) {
+      Logger::err("DXGI: EnterFullscreenMode: Failed to enter fullscreen mode");
+      return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+    }
     
     m_monitor = desc.Monitor;
     m_target  = std::move(output);
@@ -625,6 +800,12 @@ namespace dxvk {
   
   
   HRESULT DxgiSwapChain::LeaveFullscreenMode() {
+    if (m_ModeChangeInProgress) {
+      Logger::warn("Nested LeaveFullscreenMode");
+      return DXGI_STATUS_MODE_CHANGE_IN_PROGRESS;
+    }
+    scoped_bool in_progress(m_ModeChangeInProgress);
+
     if (FAILED(RestoreDisplayMode(m_monitor)))
       Logger::warn("DXGI: LeaveFullscreenMode: Failed to restore display mode");
     
@@ -638,40 +819,28 @@ namespace dxvk {
       SetGammaControl(0, nullptr);
       ReleaseMonitorData();
     }
-    
+
     // Restore internal state
     m_descFs.Windowed = TRUE;
-    m_monitor = nullptr;
     m_target  = nullptr;
+    m_monitor = wsi::getWindowMonitor(m_window);
     
-    if (!IsWindow(m_window))
+    if (!wsi::isWindow(m_window))
       return S_OK;
     
-    // Only restore the window style if the application hasn't
-    // changed them. This is in line with what native DXGI does.
-    LONG curStyle   = ::GetWindowLongW(m_window, GWL_STYLE) & ~WS_VISIBLE;
-    LONG curExstyle = ::GetWindowLongW(m_window, GWL_EXSTYLE) & ~WS_EX_TOPMOST;
-    
-    if (curStyle == (m_windowState.style & ~(WS_VISIBLE | WS_OVERLAPPEDWINDOW))
-     && curExstyle == (m_windowState.exstyle & ~(WS_EX_TOPMOST | WS_EX_OVERLAPPEDWINDOW))) {
-      ::SetWindowLongW(m_window, GWL_STYLE,   m_windowState.style);
-      ::SetWindowLongW(m_window, GWL_EXSTYLE, m_windowState.exstyle);
+    if (!wsi::leaveFullscreenMode(m_window, &m_windowState)) {
+      Logger::err("DXGI: LeaveFullscreenMode: Failed to exit fullscreen mode");
+      return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
     }
-    
-    // Restore window position and apply the style
-    const RECT rect = m_windowState.rect;
-    
-    ::SetWindowPos(m_window, (m_windowState.exstyle & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
-      rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
-      SWP_FRAMECHANGED | SWP_NOACTIVATE);
+    wsi::restoreWindowState(m_window, &m_windowState, true);
     
     return S_OK;
   }
   
   
   HRESULT DxgiSwapChain::ChangeDisplayMode(
-          IDXGIOutput*            pOutput,
-    const DXGI_MODE_DESC*         pDisplayMode) {
+          IDXGIOutput1*           pOutput,
+    const DXGI_MODE_DESC1*        pDisplayMode) {
     if (!pOutput)
       return DXGI_ERROR_INVALID_CALL;
     
@@ -679,40 +848,56 @@ namespace dxvk {
     DXGI_OUTPUT_DESC outputDesc;
     pOutput->GetDesc(&outputDesc);
     
-    DXGI_MODE_DESC preferredMode = *pDisplayMode;
-    DXGI_MODE_DESC selectedMode;
+    DXGI_MODE_DESC1 preferredMode = *pDisplayMode;
+    DXGI_MODE_DESC1 selectedMode = { };
+
+    if (!(m_desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH)) {
+      preferredMode.Width = 0;
+      preferredMode.Height = 0;
+    }
 
     if (preferredMode.Format == DXGI_FORMAT_UNKNOWN)
       preferredMode.Format = m_desc.Format;
     
-    HRESULT hr = pOutput->FindClosestMatchingMode(
+    HRESULT hr = pOutput->FindClosestMatchingMode1(
       &preferredMode, &selectedMode, nullptr);
-    
+
     if (FAILED(hr)) {
       Logger::err(str::format(
         "DXGI: Failed to query closest mode:",
         "\n  Format: ", preferredMode.Format,
         "\n  Mode:   ", preferredMode.Width, "x", preferredMode.Height,
-          "@", preferredMode.RefreshRate.Numerator / preferredMode.RefreshRate.Denominator));
+          "@", preferredMode.RefreshRate.Numerator / std::max(preferredMode.RefreshRate.Denominator, 1u)));
       return hr;
     }
-    
-    DEVMODEW devMode = { };
-    devMode.dmSize       = sizeof(devMode);
-    devMode.dmFields     = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
-    devMode.dmPelsWidth  = selectedMode.Width;
-    devMode.dmPelsHeight = selectedMode.Height;
-    devMode.dmBitsPerPel = GetMonitorFormatBpp(selectedMode.Format);
-    
-    if (selectedMode.RefreshRate.Numerator != 0)  {
-      devMode.dmFields |= DM_DISPLAYFREQUENCY;
-      devMode.dmDisplayFrequency = selectedMode.RefreshRate.Numerator
-                                 / selectedMode.RefreshRate.Denominator;
+
+    if (!selectedMode.RefreshRate.Denominator)
+      selectedMode.RefreshRate.Denominator = 1;
+
+    if (!wsi::setWindowMode(outputDesc.Monitor, m_window, &m_windowState, ConvertDisplayMode(selectedMode)))
+      return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+
+    DXGI_VK_MONITOR_DATA* monitorData = nullptr;
+
+    if (SUCCEEDED(AcquireMonitorData(outputDesc.Monitor, &monitorData))) {
+      auto refreshPeriod = computeRefreshPeriod(
+        monitorData->LastMode.RefreshRate.Numerator,
+        monitorData->LastMode.RefreshRate.Denominator);
+
+      auto t1Counter = dxvk::high_resolution_clock::get_counter();
+
+      auto t0 = dxvk::high_resolution_clock::get_time_from_counter(monitorData->FrameStats.SyncQPCTime.QuadPart);
+      auto t1 = dxvk::high_resolution_clock::get_time_from_counter(t1Counter);
+
+      monitorData->FrameStats.SyncRefreshCount += computeRefreshCount(t0, t1, refreshPeriod);
+      monitorData->FrameStats.SyncQPCTime.QuadPart = t1Counter;
+      monitorData->LastMode = selectedMode;
+      ReleaseMonitorData();
     }
 
-    return SetMonitorDisplayMode(outputDesc.Monitor, &devMode)
-      ? S_OK
-      : DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+    m_frameRateRefresh = double(selectedMode.RefreshRate.Numerator)
+                       / double(selectedMode.RefreshRate.Denominator);
+    return S_OK;
   }
   
   
@@ -720,9 +905,11 @@ namespace dxvk {
     if (!hMonitor)
       return DXGI_ERROR_INVALID_CALL;
     
-    return RestoreMonitorDisplayMode(hMonitor)
-      ? S_OK
-      : DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+    if (!wsi::restoreDisplayMode())
+      return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+
+    m_frameRateRefresh = 0.0;
+    return S_OK;
   }
   
   
@@ -741,19 +928,20 @@ namespace dxvk {
 
   HRESULT DxgiSwapChain::GetOutputFromMonitor(
           HMONITOR                  Monitor,
-          IDXGIOutput**             ppOutput) {
+          IDXGIOutput1**            ppOutput) {
     if (!ppOutput)
       return DXGI_ERROR_INVALID_CALL;
-    
-    for (uint32_t i = 0; SUCCEEDED(m_adapter->EnumOutputs(i, ppOutput)); i++) {
+
+    Com<IDXGIOutput> output;
+
+    for (uint32_t i = 0; SUCCEEDED(m_adapter->EnumOutputs(i, &output)); i++) {
       DXGI_OUTPUT_DESC outputDesc;
-      (*ppOutput)->GetDesc(&outputDesc);
+      output->GetDesc(&outputDesc);
       
       if (outputDesc.Monitor == Monitor)
-        return S_OK;
+        return output->QueryInterface(IID_PPV_ARGS(ppOutput));
       
-      (*ppOutput)->Release();
-      (*ppOutput) = nullptr;
+      output = nullptr;
     }
     
     return DXGI_ERROR_NOT_FOUND;
@@ -763,9 +951,27 @@ namespace dxvk {
   HRESULT DxgiSwapChain::AcquireMonitorData(
           HMONITOR                hMonitor,
           DXGI_VK_MONITOR_DATA**  ppData) {
-    return m_monitorInfo != nullptr
-      ? m_monitorInfo->AcquireMonitorData(hMonitor, ppData)
-      : E_NOINTERFACE;
+    if (m_monitorInfo == nullptr || !hMonitor)
+      return E_NOINTERFACE;
+
+    HRESULT hr = m_monitorInfo->AcquireMonitorData(hMonitor, ppData);
+
+    if (FAILED(hr) && HasLiveReferences()) {
+      // We may need to initialize a DXGI output to populate monitor data.
+      // If acquiring monitor data has failed previously, do not try again.
+      if (hMonitor == m_monitor && !m_monitorHasOutput)
+        return E_NOINTERFACE;
+
+      Com<IDXGIOutput1> output;
+
+      if (SUCCEEDED(GetOutputFromMonitor(hMonitor, &output)))
+        hr = m_monitorInfo->AcquireMonitorData(hMonitor, ppData);
+    }
+
+    if (hMonitor == m_monitor)
+      m_monitorHasOutput = SUCCEEDED(hr);
+
+    return hr;
   }
 
   
@@ -773,5 +979,137 @@ namespace dxvk {
     if (m_monitorInfo != nullptr)
       m_monitorInfo->ReleaseMonitorData();
   }
-  
+
+
+  void DxgiSwapChain::UpdateGlobalHDRState() {
+    // Update the global HDR state if called from the legacy NVAPI
+    // interfaces, etc.
+
+    auto state = m_factory->GlobalHDRState();
+    if (m_globalHDRStateSerial != state.Serial) {
+      SetColorSpace1(state.ColorSpace);
+
+      switch (state.Metadata.Type) {
+        case DXGI_HDR_METADATA_TYPE_NONE:
+          SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
+          break;
+        case DXGI_HDR_METADATA_TYPE_HDR10:
+          SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof(state.Metadata.HDR10), reinterpret_cast<void*>(&state.Metadata.HDR10));
+          break;
+        default:
+          Logger::err(str::format("DXGI: Unsupported HDR metadata type (global): ", state.Metadata.Type));
+          break;
+      }
+
+      m_globalHDRStateSerial = state.Serial;
+    }
+  }
+
+
+  bool DxgiSwapChain::ValidateColorSpaceSupport(
+          DXGI_FORMAT             Format,
+          DXGI_COLOR_SPACE_TYPE   ColorSpace) {
+    // RGBA16 swap chains are treated as scRGB even on SDR displays,
+    // and regular sRGB is not exposed when this format is used.
+    if (Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+      return ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+
+    // For everything else, we will always expose plain sRGB
+    if (ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+      return true;
+
+    // Only expose HDR10 color space if HDR option is enabled
+    if (ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+      return m_factory->GetOptions()->enableHDR && m_presenter->CheckColorSpaceSupport(ColorSpace);
+
+    return false;
+  }
+
+
+  HRESULT DxgiSwapChain::UpdateColorSpace(
+          DXGI_FORMAT             Format,
+          DXGI_COLOR_SPACE_TYPE   ColorSpace) {
+    // Don't do anything if the explicitly sepected color space
+    // is compatible with the back buffer format already
+    if (!ValidateColorSpaceSupport(Format, ColorSpace)) {
+      ColorSpace = Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+        ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+        : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    }
+
+    // Ensure that we pick a supported color space. This is relevant for
+    // mapping scRGB to sRGB on SDR setups, matching Windows behaviour.
+    if (!m_presenter->CheckColorSpaceSupport(ColorSpace))
+      ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+
+    HRESULT hr = m_presenter->SetColorSpace(ColorSpace);
+
+    // If this was a colorspace other than our current one,
+    // punt us into that one on the DXGI output.
+    if (SUCCEEDED(hr))
+      m_monitorInfo->PuntColorSpace(ColorSpace);
+
+    return hr;
+  }
+
+
+  HRESULT DxgiSwapChain::UpdateSourceSize(
+          UINT                    Width,
+          UINT                    Height) {
+    // Ignore this feature and do not forward it to the presenter. The interactions
+    // with scaling and rotation are not documented and do not seem very useful, as
+    // the present region serves as a scaling factor rather than clamping the source
+    // rect, and is applied post-rotation while the given coordinates are validated
+    // against the pre-rotation back buffer size. This Also appears to be a no-op
+    // with SCALING_STRETCH scaling, while introducing scaling for SCALING_NONE and
+    // actually enlarging the present region in that case.
+    m_sourceSize.width = Width;
+    m_sourceSize.height = Height;
+    return S_OK;
+  }
+
+
+  void DxgiSwapChain::UpdateTargetFrameRate(
+          UINT                    SyncInterval) {
+    if (!m_presenter2)
+      return;
+
+    // Engage the frame limiter with large sync intervals even in windowed
+    // mode since we want to avoid double-presenting to the swap chain.
+    if (SyncInterval != m_frameRateSyncInterval && m_descFs.Windowed) {
+      bool engageLimiter = SyncInterval > 1u;
+
+      m_frameRateSyncInterval = SyncInterval;
+      m_frameRateRefresh = 0.0f;
+
+      if (engageLimiter && wsi::isWindow(m_window)) {
+        wsi::WsiMode mode = { };
+
+        if (wsi::getCurrentDisplayMode(wsi::getWindowMonitor(m_window), &mode)) {
+          if (mode.refreshRate.numerator && mode.refreshRate.denominator) {
+            m_frameRateRefresh = double(mode.refreshRate.numerator)
+                               / double(mode.refreshRate.denominator);
+          }
+        }
+      }
+    } else if (!m_descFs.Windowed) {
+      // Reset tracking when in fullscreen mode
+      m_frameRateSyncInterval = 0;
+    }
+
+    // Use a negative number to indicate that the limiter should only
+    // be engaged if the target frame rate is actually exceeded
+    double frameRate = m_frameRateOption;
+
+    if (frameRate != -1.0) {
+      if (SyncInterval && frameRate == 0.0)
+        frameRate = -m_frameRateRefresh / double(SyncInterval);
+
+      if (m_frameRateLimit != frameRate) {
+        m_frameRateLimit = frameRate;
+        m_presenter2->SetTargetFrameRate(frameRate);
+      }
+    }
+  }
+
 }

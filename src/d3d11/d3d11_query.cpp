@@ -6,10 +6,12 @@ namespace dxvk {
   D3D11Query::D3D11Query(
           D3D11Device*       device,
     const D3D11_QUERY_DESC1& desc)
-  : m_device(device), m_desc(desc),
+  : D3D11DeviceChild<ID3D11Query1>(device),
+    m_desc(desc),
     m_state(D3D11_VK_QUERY_INITIAL),
-    m_d3d10(this) {
-    Rc<DxvkDevice> dxvkDevice = m_device->GetDXVKDevice();
+    m_d3d10(this),
+    m_destructionNotifier(this) {
+    Rc<DxvkDevice> dxvkDevice = m_parent->GetDXVKDevice();
 
     switch (m_desc.Query) {
       case D3D11_QUERY_EVENT:
@@ -118,15 +120,18 @@ namespace dxvk {
         return S_OK;
       }
     }
-    
-    Logger::warn("D3D11Query: Unknown interface query");
-    Logger::warn(str::format(riid));
+
+    if (riid == __uuidof(ID3DDestructionNotifier)) {
+      *ppvObject = ref(&m_destructionNotifier);
+      return S_OK;
+    }
+
+    if (logQueryInterfaceError(__uuidof(ID3D11Query), riid)) {
+      Logger::warn("D3D11Query: Unknown interface query");
+      Logger::warn(str::format(riid));
+    }
+
     return E_NOINTERFACE;
-  }
-  
-  
-  void STDMETHODCALLTYPE D3D11Query::GetDevice(ID3D11Device **ppDevice) {
-    *ppDevice = ref(m_device);
   }
   
   
@@ -212,10 +217,7 @@ namespace dxvk {
         ctx->endQuery(m_query[0]);
     }
 
-    if (unlikely(m_predicate != nullptr))
-      ctx->writePredicate(DxvkBufferSlice(m_predicate), m_query[0]);
-
-    m_resetCtr.fetch_sub(1, std::memory_order_release);
+    m_resetCtr.fetch_sub(1);
   }
   
   
@@ -234,7 +236,7 @@ namespace dxvk {
     bool result = m_state == D3D11_VK_QUERY_BEGUN || !IsScoped();
 
     m_state = D3D11_VK_QUERY_ENDED;
-    m_resetCtr.fetch_add(1, std::memory_order_acquire);
+    m_resetCtr.fetch_add(1);
     return result;
   }
 
@@ -339,26 +341,8 @@ namespace dxvk {
   }
   
   
-  DxvkBufferSlice D3D11Query::GetPredicate(DxvkContext* ctx) {
-    std::lock_guard<sync::Spinlock> lock(m_predicateLock);
-
-    if (unlikely(m_desc.Query != D3D11_QUERY_OCCLUSION_PREDICATE))
-      return DxvkBufferSlice();
-
-    if (unlikely(m_predicate != nullptr)) {
-      m_predicate = CreatePredicateBuffer();
-      ctx->writePredicate(DxvkBufferSlice(m_predicate), m_query[0]);
-    }
-
-    return DxvkBufferSlice(m_predicate);
-  }
-
-
   UINT64 D3D11Query::GetTimestampQueryFrequency() const {
-    Rc<DxvkDevice>  device  = m_device->GetDXVKDevice();
-    Rc<DxvkAdapter> adapter = device->adapter();
-
-    VkPhysicalDeviceLimits limits = adapter->deviceProperties().limits;
+    const auto& limits = m_parent->GetDXVKDevice()->properties().core.properties.limits;
     return uint64_t(1'000'000'000.0f / limits.timestampPeriod);
   }
 
@@ -369,21 +353,6 @@ namespace dxvk {
       return E_INVALIDARG;
     
     return S_OK;
-  }
-
-
-  Rc<DxvkBuffer> D3D11Query::CreatePredicateBuffer() {
-    Rc<DxvkDevice> device = m_device->GetDXVKDevice();
-
-    DxvkBufferCreateInfo info;
-    info.size   = sizeof(uint32_t);
-    info.usage  = VK_BUFFER_USAGE_TRANSFER_DST_BIT
-                | VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
-    info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT
-                | VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT;
-    info.access = VK_ACCESS_TRANSFER_WRITE_BIT
-                | VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT;
-    return device->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
   }
   
 }

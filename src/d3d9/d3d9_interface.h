@@ -1,6 +1,8 @@
 #pragma once
 
 #include "d3d9_adapter.h"
+#include "d3d9_bridge.h"
+#include "d3d9_interop.h"
 
 #include "../dxvk/dxvk_instance.h"
 
@@ -17,7 +19,12 @@ namespace dxvk {
 
   public:
 
-    D3D9InterfaceEx(bool bExtended);
+    D3D9InterfaceEx(
+              bool           bExtended,
+        const D3D9ON12_ARGS* pOverrideList,
+              uint32_t       OverrideCount);
+
+    ~D3D9InterfaceEx();
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject);
 
@@ -117,31 +124,82 @@ namespace dxvk {
 
     HRESULT STDMETHODCALLTYPE GetAdapterLUID(UINT Adapter, LUID* pLUID);
 
-    const D3D9Options& GetOptions() { return m_d3d9Options; }
+    HRESULT ValidatePresentationParametersEx(
+        const D3DPRESENT_PARAMETERS* pPresentationParameters,
+        const D3DDISPLAYMODEEX*      pFullscreenDisplayMode);
+
+    HRESULT ValidatePresentationParameters(
+        const D3DPRESENT_PARAMETERS* pPresentationParameters);
+
+    HRESULT ValidateAdapterGroupParameters(
+              HWND                   hFocusWindow,
+        const D3DPRESENT_PARAMETERS* pPresentationParameters,
+              UINT                   HeadCount);
+
+    const D3D9Options& GetOptions() const { return m_d3d9Options; }
 
     D3D9Adapter* GetAdapter(UINT Ordinal) {
       return Ordinal < m_adapters.size()
-        ? &m_adapters[Ordinal]
+        ? m_adapters[Ordinal].ptr()
         : nullptr;
     }
 
-    bool IsExtended() { return m_extended; }
+    D3DCompatibilityFlags GetD3DCompatibilityFlags() const {
+      return m_d3dCompatibility;
+    }
+
+    bool IsD3DCompatibile(D3DCompatibility d3dCompatibility) const {
+      return m_d3dCompatibility.test(d3dCompatibility);
+    }
+
+    void SetD3DCompatibility(D3DCompatibility d3dCompatibility) {
+      m_d3dCompatibility.set(d3dCompatibility);
+
+      switch (d3dCompatibility) {
+        case D3DCompatibility::D3D8:
+          Logger::info("The D3D9 interface is now operating in D3D8 compatibility mode.");
+          break;
+        default:
+          break;
+      }
+
+      RefreshAdapterFormatTables();
+    }
 
     Rc<DxvkInstance> GetInstance() { return m_instance; }
 
+    bool HasFormatsUnlocked() const { return m_unlockAdditionalFormats; }
+
+    void EnableAdditionalFormats() {
+      m_unlockAdditionalFormats = true;
+    }
+
   private:
 
-    void CacheModes(D3D9Format Format);
-
-    static const char* GetDriverDllName(DxvkGpuVendor vendor);
+    inline void RefreshAdapterFormatTables() {
+      for (auto& adapter : m_adapters)
+        adapter->RefreshFormatsTable();
+    }
 
     Rc<DxvkInstance>              m_instance;
 
-    bool                          m_extended;
+    DxvkLegacyD3DInterfaceBridge  m_legacyD3DBridge;
+    D3DCompatibilityFlags         m_d3dCompatibility;
 
     D3D9Options                   m_d3d9Options;
 
-    std::vector<D3D9Adapter>      m_adapters;
+    std::vector<Rc<D3D9Adapter>>  m_adapters;
+
+    D3D9VkInteropInterface        m_d3d9Interop;
+
+    bool m_unlockAdditionalFormats = false;
+
+    D3D9VkExtInterface            m_d3d9VkExtInterface;
+
+    static const D3D9ON12_ARGS* Find9On12Args(
+      const Rc<DxvkAdapter>& Adapter,
+      const D3D9ON12_ARGS*   pOverrides,
+            uint32_t         OverrideCount);
 
   };
 

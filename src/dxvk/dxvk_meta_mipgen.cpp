@@ -1,11 +1,14 @@
+#include "dxvk_device.h"
 #include "dxvk_meta_mipgen.h"
+
+#include <dxvk_mipgen.h>
 
 namespace dxvk {
 
-  DxvkMetaMipGenRenderPass::DxvkMetaMipGenRenderPass(
-    const Rc<vk::DeviceFn>&   vkd,
-    const Rc<DxvkImageView>&  view)
-  : m_vkd(vkd), m_view(view), m_renderPass(createRenderPass()) {
+  DxvkMetaMipGenViews::DxvkMetaMipGenViews(
+    const Rc<DxvkImageView>&  view,
+          VkPipelineBindPoint bindPoint)
+  : m_view(view), m_bindPoint(bindPoint) {
     // Determine view type based on image type
     const std::array<std::pair<VkImageViewType, VkImageViewType>, 3> viewTypes = {{
       { VK_IMAGE_VIEW_TYPE_1D_ARRAY, VK_IMAGE_VIEW_TYPE_1D_ARRAY },
@@ -13,169 +16,225 @@ namespace dxvk {
       { VK_IMAGE_VIEW_TYPE_3D,       VK_IMAGE_VIEW_TYPE_2D_ARRAY },
     }};
     
-    m_srcViewType = viewTypes.at(uint32_t(view->imageInfo().type)).first;
-    m_dstViewType = viewTypes.at(uint32_t(view->imageInfo().type)).second;
+    m_srcViewType = viewTypes.at(uint32_t(view->image()->info().type)).first;
+    m_dstViewType = viewTypes.at(uint32_t(view->image()->info().type)).second;
     
     // Create image views and framebuffers
-    m_passes.resize(view->info().numLevels - 1);
+    m_passes.resize(view->info().mipCount - 1);
     
     for (uint32_t i = 0; i < m_passes.size(); i++)
-      m_passes.at(i) = this->createFramebuffer(i);
+      m_passes[i] = createViews(i);
   }
   
   
-  DxvkMetaMipGenRenderPass::~DxvkMetaMipGenRenderPass() {
-    for (const auto& pass : m_passes) {
-      m_vkd->vkDestroyFramebuffer(m_vkd->device(), pass.framebuffer, nullptr);
-      m_vkd->vkDestroyImageView(m_vkd->device(), pass.dstView, nullptr);
-      m_vkd->vkDestroyImageView(m_vkd->device(), pass.srcView, nullptr);
-    }
-    
-    m_vkd->vkDestroyRenderPass(m_vkd->device(), m_renderPass, nullptr);
+  DxvkMetaMipGenViews::~DxvkMetaMipGenViews() {
+
   }
   
   
-  VkExtent3D DxvkMetaMipGenRenderPass::passExtent(uint32_t passId) const {
+  VkExtent3D DxvkMetaMipGenViews::computePassExtent(uint32_t passId) const {
     VkExtent3D extent = m_view->mipLevelExtent(passId + 1);
     
-    if (m_view->imageInfo().type != VK_IMAGE_TYPE_3D)
-      extent.depth = m_view->info().numLayers;
+    if (m_view->image()->info().type != VK_IMAGE_TYPE_3D)
+      extent.depth = m_view->info().layerCount;
     
     return extent;
   }
   
   
-  VkRenderPass DxvkMetaMipGenRenderPass::createRenderPass() const {
-    std::array<VkSubpassDependency, 2> subpassDeps = {{
-      { VK_SUBPASS_EXTERNAL, 0,
-        m_view->imageInfo().stages,
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0 },
-      { 0, VK_SUBPASS_EXTERNAL,
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        m_view->imageInfo().stages,
-        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-        m_view->imageInfo().access, 0 },
-    }};
-    
-    VkAttachmentDescription attachment;
-    attachment.flags            = 0;
-    attachment.format           = m_view->info().format;
-    attachment.samples          = VK_SAMPLE_COUNT_1_BIT;
-    attachment.loadOp           = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    attachment.storeOp          = VK_ATTACHMENT_STORE_OP_STORE;
-    attachment.stencilLoadOp    = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    attachment.stencilStoreOp   = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attachment.initialLayout    = VK_IMAGE_LAYOUT_UNDEFINED;
-    attachment.finalLayout      = m_view->imageInfo().layout;
-    
-    VkAttachmentReference attachmentRef;
-    attachmentRef.attachment    = 0;
-    attachmentRef.layout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    
-    VkSubpassDescription subpass;
-    subpass.flags               = 0;
-    subpass.pipelineBindPoint   = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    subpass.inputAttachmentCount = 0;
-    subpass.pInputAttachments   = nullptr;
-    subpass.colorAttachmentCount = 1;
-    subpass.pColorAttachments   = &attachmentRef;
-    subpass.pResolveAttachments = nullptr;
-    subpass.pDepthStencilAttachment = nullptr;
-    subpass.preserveAttachmentCount = 0;
-    subpass.pPreserveAttachments = nullptr;
-    
-    VkRenderPassCreateInfo info;
-    info.sType                  = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    info.pNext                  = nullptr;
-    info.flags                  = 0;
-    info.attachmentCount        = 1;
-    info.pAttachments           = &attachment;
-    info.subpassCount           = 1;
-    info.pSubpasses             = &subpass;
-    info.dependencyCount        = subpassDeps.size();
-    info.pDependencies          = subpassDeps.data();
-    
-    VkRenderPass result = VK_NULL_HANDLE;
-    if (m_vkd->vkCreateRenderPass(m_vkd->device(), &info, nullptr, &result) != VK_SUCCESS)
-      throw DxvkError("DxvkMetaMipGenRenderPass: Failed to create render pass");
-    return result;
-  }
-  
-  
-  DxvkMetaBlitPass DxvkMetaMipGenRenderPass::createFramebuffer(uint32_t pass) const {
-    DxvkMetaBlitPass result;
-    result.srcView      = VK_NULL_HANDLE;
-    result.dstView      = VK_NULL_HANDLE;
-    result.renderPass   = m_renderPass;
-    result.framebuffer  = VK_NULL_HANDLE;
-    
-    // Common image view info
-    VkImageViewCreateInfo viewInfo;
-    viewInfo.sType      = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    viewInfo.pNext      = nullptr;
-    viewInfo.flags      = 0;
-    viewInfo.image      = m_view->imageHandle();
-    viewInfo.format     = m_view->info().format;
-    viewInfo.components = {
-      VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
-      VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY };
-    
-    // Create source image view, which points to
-    // the one mip level we're going to sample.
-    VkImageSubresourceRange srcSubresources;
-    srcSubresources.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-    srcSubresources.baseMipLevel   = m_view->info().minLevel + pass;
-    srcSubresources.levelCount     = 1;
-    srcSubresources.baseArrayLayer = m_view->info().minLayer;
-    srcSubresources.layerCount     = m_view->info().numLayers;
-    
-    viewInfo.viewType         = m_srcViewType;
-    viewInfo.subresourceRange = srcSubresources;
-    
-    if (m_vkd->vkCreateImageView(m_vkd->device(), &viewInfo, nullptr, &result.srcView) != VK_SUCCESS)
-      throw DxvkError("DxvkMetaMipGenRenderPass: Failed to create source image view");
+  DxvkMetaMipGenViews::PassViews DxvkMetaMipGenViews::createViews(uint32_t pass) const {
+    PassViews result = { };
+
+    // Source image view
+    DxvkImageViewKey srcViewInfo;
+    srcViewInfo.viewType = m_srcViewType;
+    srcViewInfo.format = m_view->info().format;
+    srcViewInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    srcViewInfo.aspects = m_view->info().aspects;
+    srcViewInfo.mipIndex = m_view->info().mipIndex + pass;
+    srcViewInfo.mipCount = 1;
+    srcViewInfo.layerIndex = m_view->info().layerIndex;
+    srcViewInfo.layerCount = m_view->info().layerCount;
+
+    result.src = m_view->image()->createView(srcViewInfo);
     
     // Create destination image view, which points
     // to the mip level we're going to render to.
     VkExtent3D dstExtent = m_view->mipLevelExtent(pass + 1);
     
-    VkImageSubresourceRange dstSubresources;
-    dstSubresources.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-    dstSubresources.baseMipLevel   = m_view->info().minLevel + pass + 1;
-    dstSubresources.levelCount     = 1;
+    DxvkImageViewKey dstViewInfo;
+    dstViewInfo.viewType = m_dstViewType;
+    dstViewInfo.format = m_view->info().format;
+    dstViewInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    dstViewInfo.aspects = m_view->info().aspects;
+    dstViewInfo.mipIndex = m_view->info().mipIndex + pass + 1;
+    dstViewInfo.mipCount = 1u;
     
-    if (m_view->imageInfo().type != VK_IMAGE_TYPE_3D) {
-      dstSubresources.baseArrayLayer = m_view->info().minLayer;
-      dstSubresources.layerCount     = m_view->info().numLayers;
+    if (m_view->image()->info().type != VK_IMAGE_TYPE_3D) {
+      dstViewInfo.layerIndex = m_view->info().layerIndex;
+      dstViewInfo.layerCount = m_view->info().layerCount;
     } else {
-      dstSubresources.baseArrayLayer = 0;
-      dstSubresources.layerCount     = dstExtent.depth;
+      dstViewInfo.layerIndex = 0;
+      dstViewInfo.layerCount = dstExtent.depth;
     }
-    
-    viewInfo.viewType         = m_dstViewType;
-    viewInfo.subresourceRange = dstSubresources;
-    
-    if (m_vkd->vkCreateImageView(m_vkd->device(), &viewInfo, nullptr, &result.dstView) != VK_SUCCESS)
-      throw DxvkError("DxvkMetaMipGenRenderPass: Failed to create target image view");
-    
-    // Create framebuffer using the destination
-    // image view as its color attachment.
-    VkFramebufferCreateInfo fboInfo;
-    fboInfo.sType           = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    fboInfo.pNext           = nullptr;
-    fboInfo.flags           = 0;
-    fboInfo.renderPass      = m_renderPass;
-    fboInfo.attachmentCount = 1;
-    fboInfo.pAttachments    = &result.dstView;
-    fboInfo.width           = dstExtent.width;
-    fboInfo.height          = dstExtent.height;
-    fboInfo.layers          = dstSubresources.layerCount;
-    
-    if (m_vkd->vkCreateFramebuffer(m_vkd->device(), &fboInfo, nullptr, &result.framebuffer) != VK_SUCCESS)
-      throw DxvkError("DxvkMetaMipGenRenderPass: Failed to create target framebuffer");
-    
+
+    if (m_bindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+      dstViewInfo.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+      dstViewInfo.layout = VK_IMAGE_LAYOUT_GENERAL;
+    }
+
+    result.dst = m_view->image()->createView(dstViewInfo);
+
     return result;
   }
   
+
+  DxvkMetaMipGenObjects::DxvkMetaMipGenObjects(DxvkDevice* device)
+  : m_device(device), m_layout(createPipelineLayout()) {
+
+  }
+
+
+  DxvkMetaMipGenObjects::~DxvkMetaMipGenObjects() {
+    auto vk = m_device->vkd();
+
+    for (const auto& p : m_pipelines)
+      vk->vkDestroyPipeline(vk->device(), p.second.pipeline, nullptr);
+  }
+
+
+  bool DxvkMetaMipGenObjects::checkFormatSupport(
+          VkFormat              viewFormat) {
+    std::lock_guard lock(m_mutex);
+    auto entry = m_formatSupport.find(viewFormat);
+
+    if (entry != m_formatSupport.end())
+      return entry->second;
+
+    bool support = queryFormatSupport(viewFormat);
+    m_formatSupport.insert({ viewFormat, support });
+
+    return support;
+  }
+
+
+  DxvkMetaMipGenPipeline DxvkMetaMipGenObjects::getPipeline(
+          VkFormat              viewFormat) {
+    std::lock_guard lock(m_mutex);
+
+    auto entry = m_pipelines.find(viewFormat);
+
+    if (entry != m_pipelines.end())
+      return entry->second;
+
+    DxvkMetaMipGenPipeline pipeline = createPipeline(viewFormat);
+    m_pipelines.insert({ viewFormat, pipeline });
+    return pipeline;
+  }
+
+
+  const DxvkPipelineLayout* DxvkMetaMipGenObjects::createPipelineLayout() const {
+    std::array<DxvkDescriptorSetLayoutBinding, 2> bindings = {{
+      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u,                  VK_SHADER_STAGE_COMPUTE_BIT },
+      { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, MipCount + MipCount, VK_SHADER_STAGE_COMPUTE_BIT },
+    }};
+
+    return m_device->createBuiltInPipelineLayout(DxvkPipelineLayoutFlag::UsesSamplerHeap,
+      VK_SHADER_STAGE_COMPUTE_BIT, sizeof(DxvkMetaMipGenPushConstants), bindings.size(), bindings.data());
+  }
+
+
+  DxvkMetaMipGenPipeline DxvkMetaMipGenObjects::createPipeline(VkFormat format) const {
+    auto formatInfo = lookupFormatInfo(format);
+
+    const std::array<VkSpecializationMapEntry, 2u> specMap = {{
+      { 0u, offsetof(DxvkMetaMipGenSpecConstants, format),          sizeof(VkFormat) },
+      { 1u, offsetof(DxvkMetaMipGenSpecConstants, formatDwords),    sizeof(uint32_t) },
+    }};
+
+    DxvkMetaMipGenSpecConstants specConstants = { };
+    specConstants.format = format;
+    specConstants.formatDwords = std::max<uint32_t>(1u,
+      formatInfo->elementSize / sizeof(uint32_t));
+
+    VkSpecializationInfo specInfo = { };
+    specInfo.mapEntryCount = specMap.size();
+    specInfo.pMapEntries = specMap.data();
+    specInfo.dataSize = sizeof(specConstants);
+    specInfo.pData = &specConstants;
+
+    util::DxvkBuiltInShaderStage shader(dxvk_mipgen, &specInfo);
+
+    DxvkMetaMipGenPipeline pipeline = { };
+    pipeline.layout = m_layout;
+    pipeline.mipsPerStep = MipCount;
+    pipeline.pipeline = m_device->createBuiltInComputePipeline(m_layout, shader);
+
+    return pipeline;
+  }
+
+
+  bool DxvkMetaMipGenObjects::queryFormatSupport(
+          VkFormat              viewFormat) const {
+    // Fixed list of formats that the shader understands
+    static const std::array<VkFormat, 27> s_formats = {{
+      VK_FORMAT_R8_UNORM,
+      VK_FORMAT_R8_SNORM,
+      VK_FORMAT_R8G8_UNORM,
+      VK_FORMAT_R8G8_SNORM,
+      VK_FORMAT_R16_SFLOAT,
+      VK_FORMAT_R16G16_SFLOAT,
+      VK_FORMAT_R8G8B8A8_UNORM,
+      VK_FORMAT_B8G8R8A8_UNORM,
+      VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+      VK_FORMAT_R8G8B8A8_SNORM,
+      VK_FORMAT_B8G8R8A8_SNORM,
+      VK_FORMAT_A8B8G8R8_SNORM_PACK32,
+      VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+      VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+      VK_FORMAT_A2R10G10B10_SNORM_PACK32,
+      VK_FORMAT_A2B10G10R10_SNORM_PACK32,
+      VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+      VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_FORMAT_R16_UNORM,
+      VK_FORMAT_R16_SNORM,
+      VK_FORMAT_R32_SFLOAT,
+      VK_FORMAT_R16G16_UNORM,
+      VK_FORMAT_R16G16_SNORM,
+      VK_FORMAT_R32G32_SFLOAT,
+      VK_FORMAT_R16G16B16A16_UNORM,
+      VK_FORMAT_R16G16B16A16_SNORM,
+      VK_FORMAT_R32G32B32A32_SFLOAT,
+    }};
+
+    if (!m_device->perfHints().preferComputeMipGen)
+      return false;
+
+    // Check whether the shader actually supports the format in question
+    if (std::find(s_formats.begin(), s_formats.end(), viewFormat) == s_formats.end())
+      return false;
+
+    // The shader has some feature requirements that aren't otherwise
+    // needed to run DXVK, make sure everything is supported.
+    if (!m_device->features().vk12.shaderFloat16
+     || !m_device->features().khrShaderSubgroupUniformControlFlow.shaderSubgroupUniformControlFlow)
+      return false;
+
+    // Ensure that the format can support the required usage patterns
+    auto formatFeatures = m_device->adapter()->getFormatFeatures(viewFormat);
+
+    if (!(formatFeatures.optimal & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)
+     || !(formatFeatures.optimal & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
+      return false;
+
+    // Large formats may exceed available LDS size. Overestimate usage a little.
+    uint32_t ldsSize = (1u << (MipCount + MipCount)) * std::max<uint32_t>(1u,
+      lookupFormatInfo(viewFormat)->elementSize / sizeof(uint32_t));
+
+    if (ldsSize > m_device->properties().core.properties.limits.maxComputeSharedMemorySize)
+      return false;
+
+    return true;
+  }
+
 }

@@ -1,13 +1,16 @@
 #pragma once
 
+#define D3D11_NO_HELPERS
+
 #include "d3d9_include.h"
+#include "d3d9_caps.h"
 
 #include "d3d9_format.h"
 
-#include "../dxso/dxso_common.h"
 #include "../dxvk/dxvk_device.h"
 
 #include "../util/util_matrix.h"
+#include "../util/util_misc.h"
 
 #include <d3dcommon.h>
 
@@ -16,14 +19,6 @@ namespace dxvk {
   struct D3D9ShaderMasks {
     uint32_t samplerMask;
     uint32_t rtMask;
-  };
-
-  static constexpr D3D9ShaderMasks FixedFunctionMask =
-    { 0b1111111, 0b1 };
-
-  struct D3D9MipFilter {
-    bool                MipsEnabled;
-    VkSamplerMipmapMode MipFilter;
   };
 
   struct D3D9BlendState {
@@ -45,35 +40,64 @@ namespace dxvk {
     }
   }
 
+  /**
+   * @brief Returns whether or not the sampler index is valid
+   *
+   * @param Sampler Sampler index (according to the API)
+   */
   inline bool InvalidSampler(DWORD Sampler) {
-    if (Sampler > 15 && Sampler < D3DDMAPSAMPLER)
+    if (Sampler >= caps::MaxTexturesPS && Sampler < D3DDMAPSAMPLER)
       return true;
 
     if (Sampler > D3DVERTEXTEXTURESAMPLER3)
       return true;
-    
+
     return false;
   }
 
+  /**
+   * @brief The first sampler that belongs to the vertex shader according to our internal way of storing samplers
+   */
+  constexpr uint32_t FirstVSSamplerSlot = caps::MaxTexturesPS + 1;
+
+  /**
+   * @brief Remaps a sampler index by the API to an internal one
+   *
+   * Remaps the sampler index according to the way the API counts them to how we count and store them internally.
+   *
+   * @param Sampler Sampler index (according to API)
+   * @return DWORD Sampler index (according to our internal way of storing samplers)
+   */
   inline DWORD RemapSamplerState(DWORD Sampler) {
     if (Sampler >= D3DDMAPSAMPLER)
-      Sampler = 16 + (Sampler - D3DDMAPSAMPLER);
+      Sampler = caps::MaxTexturesPS + (Sampler - D3DDMAPSAMPLER);
 
     return Sampler;
   }
 
-  inline std::pair<DxsoProgramType, DWORD> RemapStateSamplerShader(DWORD Sampler) {
-    if (Sampler >= 17)
-      return std::make_pair(DxsoProgramTypes::VertexShader, Sampler - 17);
 
-    return std::make_pair(DxsoProgramTypes::PixelShader, Sampler);
+  /**
+   * @brief Returns whether the sampler belongs to the vertex shader.
+   *
+   * The displacement map sampler is part of a fixed function feature,
+   * so it does not belong to the vertex shader.
+   * @param Sampler Sampler index (according to our internal way of storing samplers)
+   */
+  constexpr bool IsVSSampler(uint32_t Sampler) {
+    return Sampler >= FirstVSSamplerSlot;
   }
 
-  inline std::pair<DxsoProgramType, DWORD> RemapSamplerShader(DWORD Sampler) {
-    Sampler = RemapSamplerState(Sampler);
-
-    return RemapStateSamplerShader(Sampler);
+  /**
+   * @brief Returns whether the sampler belongs to the pixel shader.
+   *
+   * The displacement map sampler is part of a fixed function feature,
+   * so it does not belong to the pixel shader.
+   * @param Sampler Sampler index (according to our internal way of storing samplers)
+   */
+  constexpr bool IsPSSampler(uint32_t Sampler) {
+    return Sampler <= caps::MaxTexturesPS;
   }
+
 
   template <typename T, typename J>
   void CastRefPrivate(J* ptr, bool AddRef) {
@@ -91,33 +115,25 @@ namespace dxvk {
           ID3DBlob** ppDisassembly);
 
   HRESULT DecodeMultiSampleType(
-        D3DMULTISAMPLE_TYPE       MultiSample,
-        DWORD                     MultisampleQuality,
-        VkSampleCountFlagBits*    pCount);
+          D3DMULTISAMPLE_TYPE       MultiSample,
+          DWORD                     MultisampleQuality,
+          VkSampleCountFlagBits*    pSampleCount);
 
   VkFormat GetPackedDepthStencilFormat(D3D9Format Format);
 
-  VkFormatFeatureFlags GetImageFormatFeatures(DWORD Usage);
+  VkFormatFeatureFlags2 GetImageFormatFeatures(DWORD Usage);
 
   VkImageUsageFlags GetImageUsageFlags(DWORD Usage);
-
-  inline void DecodeD3DCOLOR(D3DCOLOR color, float* rgba) {
-    // Encoded in D3DCOLOR as argb
-    rgba[3] = (float)((color & 0xff000000) >> 24) / 255.0f;
-    rgba[0] = (float)((color & 0x00ff0000) >> 16) / 255.0f;
-    rgba[1] = (float)((color & 0x0000ff00) >> 8)  / 255.0f;
-    rgba[2] = (float)((color & 0x000000ff))       / 255.0f;
-  }
 
   inline VkFormat PickSRGB(VkFormat format, VkFormat srgbFormat, bool srgb) {
     return srgb ? srgbFormat : format;
   }
 
-  inline VkShaderStageFlagBits GetShaderStage(DxsoProgramType ProgramType) {
-    switch (ProgramType) {
-      case DxsoProgramTypes::VertexShader:  return VK_SHADER_STAGE_VERTEX_BIT;
-      case DxsoProgramTypes::PixelShader:   return VK_SHADER_STAGE_FRAGMENT_BIT;
-      default:                              return VkShaderStageFlagBits(0);
+  constexpr VkShaderStageFlagBits GetShaderStage(D3D9ShaderType ShaderType) {
+    switch (ShaderType) {
+      case D3D9ShaderType::VertexShader: return VK_SHADER_STAGE_VERTEX_BIT;
+      case D3D9ShaderType::PixelShader:  return VK_SHADER_STAGE_FRAGMENT_BIT;
+      default:                           return VkShaderStageFlagBits(0);
     }
   }
 
@@ -138,7 +154,7 @@ namespace dxvk {
     if (Matrix == nullptr) // Identity.
       return Matrix4();
 
-    return *(reinterpret_cast<const Matrix4*>(Matrix));
+    return Matrix4(Matrix->m);
   }
 
   uint32_t GetVertexCount(D3DPRIMITIVETYPE type, UINT count);
@@ -149,13 +165,26 @@ namespace dxvk {
 
   VkBlendOp DecodeBlendOp(D3DBLENDOP BlendOp);
 
-  VkFilter DecodeFilter(D3DTEXTUREFILTERTYPE Filter);
+  inline VkFilter DecodeFilter(D3DTEXTUREFILTERTYPE Filter) {
+    return Filter > D3DTEXF_POINT ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+  }
 
-  D3D9MipFilter DecodeMipFilter(D3DTEXTUREFILTERTYPE Filter);
+  inline VkSamplerMipmapMode DecodeMipFilter(D3DTEXTUREFILTERTYPE Filter) {
+    return Filter > D3DTEXF_POINT ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+  }
 
-  bool IsAnisotropic(D3DTEXTUREFILTERTYPE Filter);
+  inline VkSamplerAddressMode DecodeAddressMode(D3DTEXTUREADDRESS Mode) {
+    constexpr uint32_t Lut =
+      (uint32_t(VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT)      << (3 * D3DTADDRESS_MIRROR)) |
+      (uint32_t(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE)        << (3 * D3DTADDRESS_CLAMP)) |
+      (uint32_t(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER)      << (3 * D3DTADDRESS_BORDER)) |
+      (uint32_t(VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE) << (3 * D3DTADDRESS_MIRRORONCE));
 
-  VkSamplerAddressMode DecodeAddressMode(D3DTEXTUREADDRESS Mode);
+    // VK_SAMPLER_ADDRESS_MODE_REPEAT has a value of 0, so we
+    // get it for free if the app passes an unsupported value
+    uint32_t shift = std::min(uint32_t(Mode) * 3u, 31u);
+    return VkSamplerAddressMode((uint32_t(Lut) >> shift) & 0x7u);
+  }
 
   VkCompareOp DecodeCompareOp(D3DCMPFUNC Func);
 
@@ -179,19 +208,19 @@ namespace dxvk {
 
   void ConvertRect(RECT rect, VkOffset2D& offset, VkExtent2D& extent);
 
-  inline float GetDepthBufferRValue(VkFormat Format) {
+  inline float GetDepthBufferRValue(VkFormat Format, int32_t vendorId, bool exact, bool forceUnorm) {
     switch (Format) {
       case VK_FORMAT_D16_UNORM_S8_UINT:
       case VK_FORMAT_D16_UNORM:
-        return float(1 << 16);
+        return (vendorId == 0x10de && !exact) ? float(1 << 15) : float(1 << 16);
 
       case VK_FORMAT_D24_UNORM_S8_UINT:
-        return float(1 << 24);
+        return (vendorId == 0x10de && !exact) ? float(1 << 23) : float(1 << 24);
 
       default:
       case VK_FORMAT_D32_SFLOAT_S8_UINT:
       case VK_FORMAT_D32_SFLOAT:
-        return float(1 << 23);
+        return forceUnorm ? float(1 << 24) : float(1 << 23);
     }
   }
 
@@ -199,47 +228,10 @@ namespace dxvk {
   UINT CompactSparseList(T* pData, UINT Mask) {
     uint32_t count = 0;
 
-    while (Mask != 0) {
-      uint32_t id = bit::tzcnt(Mask);
+    for (uint32_t id : bit::BitMask(Mask))
       pData[count++] = pData[id];
-      Mask &= Mask - 1;
-    }
 
     return count;
-  }
-
-  bool IsDepthFormat(D3D9Format Format);
-
-  inline bool operator == (const D3DVIEWPORT9& a, const D3DVIEWPORT9& b) {
-    return a.X      == b.X      &&
-           a.Y      == b.Y      &&
-           a.Width  == b.Width  &&
-           a.Height == b.Height &&
-           a.MinZ   == b.MinZ   &&
-           a.MaxZ   == b.MaxZ;
-  }
-
-  inline bool operator != (const D3DVIEWPORT9& a, const D3DVIEWPORT9& b) {
-    return !(a == b);
-  }
-
-  inline bool operator == (const RECT& a, const RECT& b) {
-    return a.left   == b.left  &&
-           a.right  == b.right &&
-           a.top    == b.top   &&
-           a.bottom == b.bottom;
-  }
-
-  inline bool operator != (const RECT& a, const RECT& b) {
-    return !(a == b);
-  }
-
-  inline bool operator == (const POINT& a, const POINT& b) {
-    return a.x == b.x && a.y == b.y;
-  }
-
-  inline bool operator != (const POINT& a, const POINT& b) {
-    return !(a == b);
   }
 
   inline bool IsPoolManaged(D3DPOOL Pool) {
@@ -247,7 +239,7 @@ namespace dxvk {
   }
 
   inline D3DRENDERSTATETYPE ColorWriteIndex(uint32_t i) {
-    return D3DRENDERSTATETYPE(i ? D3DRS_COLORWRITEENABLE1 + i - 1 : D3DRS_COLORWRITEENABLE);
+    return D3DRENDERSTATETYPE(i ? D3DRENDERSTATETYPE(D3DRS_COLORWRITEENABLE1 + i - 1) : D3DRS_COLORWRITEENABLE);
   }
 
   inline bool AreFormatsSimilar(D3D9Format srcFormat, D3D9Format dstFormat) {
@@ -268,6 +260,9 @@ namespace dxvk {
            uint32_t(offsets[1].y) > extent.height;
   }
 
+  /**
+   * @brief Mirrors D3DTEXTURESTAGESTATETYPE but starts at 0
+   */
   enum D3D9TextureStageStateTypes : uint32_t
   {
       DXVK_TSS_COLOROP        =  0,
@@ -297,8 +292,61 @@ namespace dxvk {
   constexpr uint32_t DXVK_TSS_TCI_CAMERASPACEREFLECTIONVECTOR   = 0x00030000;
   constexpr uint32_t DXVK_TSS_TCI_SPHEREMAP                     = 0x00040000;
 
+  /**
+   * @brief Remaps a texture stage type by the API to an internal one
+   *
+   * @param Type Texture stage type according to the API
+   * @return D3D9TextureStageStateTypes Texture stage type according to our internal way of storing them
+   */
   inline D3D9TextureStageStateTypes RemapTextureStageStateType(D3DTEXTURESTAGESTATETYPE Type) {
     return D3D9TextureStageStateTypes(Type - 1);
   }
 
 }
+
+
+inline bool operator == (const D3DVIEWPORT9& a, const D3DVIEWPORT9& b) {
+  return a.X      == b.X      &&
+         a.Y      == b.Y      &&
+         a.Width  == b.Width  &&
+         a.Height == b.Height &&
+         a.MinZ   == b.MinZ   &&
+         a.MaxZ   == b.MaxZ;
+}
+
+inline bool operator != (const D3DVIEWPORT9& a, const D3DVIEWPORT9& b) {
+  return !(a == b);
+}
+
+
+// Missing in some versions of mingw headers
+#ifndef _MSC_VER
+inline bool operator == (const RECT& a, const RECT& b) {
+  return a.left   == b.left  &&
+         a.right  == b.right &&
+         a.top    == b.top   &&
+         a.bottom == b.bottom;
+}
+
+inline bool operator != (const RECT& a, const RECT& b) {
+  return !(a == b);
+}
+#endif /* _MSC_VER */
+
+inline bool operator == (const POINT& a, const POINT& b) {
+  return a.x == b.x && a.y == b.y;
+}
+
+inline bool operator != (const POINT& a, const POINT& b) {
+  return !(a == b);
+}
+
+inline bool operator == (const D3DDISPLAYMODEEX& a, const D3DDISPLAYMODEEX& b) {
+  return a.Size             == b.Size             &&
+         a.Width            == b.Width            &&
+         a.Height           == b.Height           &&
+         a.RefreshRate      == b.RefreshRate      &&
+         a.Format           == b.Format           &&
+         a.ScanLineOrdering == b.ScanLineOrdering;
+}
+

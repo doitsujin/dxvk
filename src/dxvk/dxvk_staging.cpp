@@ -3,68 +3,62 @@
 
 namespace dxvk {
   
-  DxvkStagingDataAlloc::DxvkStagingDataAlloc(const Rc<DxvkDevice>& device)
-  : m_device(device) {
+  DxvkStagingBuffer::DxvkStagingBuffer(
+    const Rc<DxvkDevice>&     device,
+          VkDeviceSize        size)
+  : m_device(device), m_offset(0), m_size(size) {
 
   }
 
 
-  DxvkStagingDataAlloc::~DxvkStagingDataAlloc() {
+  DxvkStagingBuffer::~DxvkStagingBuffer() {
 
   }
 
 
-  DxvkBufferSlice DxvkStagingDataAlloc::alloc(VkDeviceSize align, VkDeviceSize size) {
-    if (size > MaxBufferSize)
-      return DxvkBufferSlice(createBuffer(size));
-    
-    if (m_buffer == nullptr)
-      m_buffer = createBuffer(MaxBufferSize);
-    
-    if (!m_buffer->isInUse())
+  DxvkBufferSlice DxvkStagingBuffer::alloc(VkDeviceSize size) {
+    DxvkBufferCreateInfo info;
+    info.size   = size;
+    info.usage  = VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
+                | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT
+                | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    info.access = VK_ACCESS_TRANSFER_READ_BIT
+                | VK_ACCESS_SHADER_READ_BIT;
+    info.debugName = "Staging buffer";
+
+    VkDeviceSize alignedSize = dxvk::align(size, 256u);
+    m_allocationCounter += alignedSize;
+
+    if (2 * alignedSize > m_size) {
+      return DxvkBufferSlice(m_device->createBuffer(info,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+    }
+
+    if (m_offset + alignedSize > m_size || m_buffer == nullptr) {
+      info.size = m_size;
+
+      // Free resources first if possible, in some rare
+      // situations this may help avoid a memory allocation.
+      m_buffer = nullptr;
+      m_buffer = m_device->createBuffer(info,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
       m_offset = 0;
-    
-    m_offset = dxvk::align(m_offset, align);
-
-    if (m_offset + size > MaxBufferSize) {
-      m_offset = 0;
-
-      if (m_buffers.size() < MaxBufferCount)
-        m_buffers.push(std::move(m_buffer));
-
-      if (!m_buffers.front()->isInUse()) {
-        m_buffer = std::move(m_buffers.front());
-        m_buffers.pop();
-      } else {
-        m_buffer = createBuffer(MaxBufferSize);
-      }
     }
 
     DxvkBufferSlice slice(m_buffer, m_offset, size);
-    m_offset = dxvk::align(m_offset + size, align);
+    m_offset += alignedSize;
     return slice;
   }
 
 
-  void DxvkStagingDataAlloc::trim() {
+  void DxvkStagingBuffer::reset() {
     m_buffer = nullptr;
     m_offset = 0;
 
-    while (!m_buffers.empty())
-      m_buffers.pop();
-  }
-
-
-  Rc<DxvkBuffer> DxvkStagingDataAlloc::createBuffer(VkDeviceSize size) {
-    DxvkBufferCreateInfo info;
-    info.size   = size;
-    info.usage  = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    info.access = VK_ACCESS_TRANSFER_READ_BIT;
-
-    return m_device->createBuffer(info,
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    m_allocationCounterValueOnReset = m_allocationCounter;
   }
   
 }

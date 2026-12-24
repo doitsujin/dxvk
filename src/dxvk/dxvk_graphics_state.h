@@ -1,8 +1,12 @@
 #pragma once
 
+#include "dxvk_format.h"
 #include "dxvk_limits.h"
 
+#include <atomic>
 #include <cstring>
+#include <optional>
+#include <utility>
 
 namespace dxvk {
 
@@ -165,8 +169,7 @@ namespace dxvk {
     : m_binding   (uint32_t(binding)),
       m_stride    (uint32_t(stride)),
       m_inputRate (uint32_t(inputRate)),
-      m_reserved  (0),
-      m_divisor   (divisor) { }
+      m_divisor   (uint32_t(divisor < (1u << 14) ? divisor : 0u)) { }
     
     uint32_t binding() const {
       return m_binding;
@@ -201,8 +204,7 @@ namespace dxvk {
     uint32_t m_binding                : 5;
     uint32_t m_stride                 : 12;
     uint32_t m_inputRate              : 1;
-    uint32_t m_reserved               : 14;
-    uint32_t m_divisor;
+    uint32_t m_divisor                : 14;
 
   };
 
@@ -221,63 +223,56 @@ namespace dxvk {
 
     DxvkRsInfo(
             VkBool32              depthClipEnable,
-            VkBool32              depthBiasEnable,
             VkPolygonMode         polygonMode,
-            VkCullModeFlags       cullMode,
-            VkFrontFace           frontFace,
-            uint32_t              viewportCount,
-            VkSampleCountFlags    sampleCount)
-    : m_depthClipEnable (uint32_t(depthClipEnable)),
-      m_depthBiasEnable (uint32_t(depthBiasEnable)),
-      m_polygonMode     (uint32_t(polygonMode)),
-      m_cullMode        (uint32_t(cullMode)),
-      m_frontFace       (uint32_t(frontFace)),
-      m_viewportCount   (uint32_t(viewportCount)),
-      m_sampleCount     (uint32_t(sampleCount)),
+            VkSampleCountFlags    sampleCount,
+            VkConservativeRasterizationModeEXT conservativeMode,
+            VkBool32              flatShading,
+            VkLineRasterizationModeEXT lineMode)
+    : m_depthClipEnable (uint16_t(depthClipEnable)),
+      m_polygonMode     (uint16_t(polygonMode)),
+      m_sampleCount     (uint16_t(sampleCount)),
+      m_conservativeMode(uint16_t(conservativeMode)),
+      m_flatShading     (uint16_t(flatShading)),
+      m_lineMode        (uint16_t(lineMode)),
       m_reserved        (0) { }
     
     VkBool32 depthClipEnable() const {
       return VkBool32(m_depthClipEnable);
     }
 
-    VkBool32 depthBiasEnable() const {
-      return VkBool32(m_depthBiasEnable);
-    }
-
     VkPolygonMode polygonMode() const {
       return VkPolygonMode(m_polygonMode);
-    }
-
-    VkCullModeFlags cullMode() const {
-      return VkCullModeFlags(m_cullMode);
-    }
-
-    VkFrontFace frontFace() const {
-      return VkFrontFace(m_frontFace);
-    }
-
-    uint32_t viewportCount() const {
-      return m_viewportCount;
     }
 
     VkSampleCountFlags sampleCount() const {
       return VkSampleCountFlags(m_sampleCount);
     }
 
-    void setViewportCount(uint32_t viewportCount) {
-      m_viewportCount = viewportCount;
+    VkConservativeRasterizationModeEXT conservativeMode() const {
+      return VkConservativeRasterizationModeEXT(m_conservativeMode);
+    }
+
+    VkBool32 flatShading() const {
+      return VkBool32(m_flatShading);
+    }
+
+    VkLineRasterizationModeEXT lineMode() const {
+      return VkLineRasterizationModeEXT(m_lineMode);
+    }
+
+    bool eq(const DxvkRsInfo& other) const {
+      return !std::memcmp(this, &other, sizeof(*this));
     }
 
   private:
 
-    uint32_t m_depthClipEnable        : 1;
-    uint32_t m_depthBiasEnable        : 1;
-    uint32_t m_polygonMode            : 2;
-    uint32_t m_cullMode               : 2;
-    uint32_t m_frontFace              : 1;
-    uint32_t m_viewportCount          : 5;
-    uint32_t m_sampleCount            : 5;
-    uint32_t m_reserved               : 15;
+    uint16_t m_depthClipEnable        : 1;
+    uint16_t m_polygonMode            : 2;
+    uint16_t m_sampleCount            : 5;
+    uint16_t m_conservativeMode       : 2;
+    uint16_t m_flatShading            : 1;
+    uint16_t m_lineMode               : 2;
+    uint16_t m_reserved               : 3;
   
   };
 
@@ -330,113 +325,6 @@ namespace dxvk {
 
 
   /**
-   * \brief Packed depth-stencil metadata
-   *
-   * Stores some flags and the depth-compare op in
-   * two bytes. Stencil ops are stored separately.
-   */
-  class DxvkDsInfo {
-
-  public:
-
-    DxvkDsInfo() = default;
-
-    DxvkDsInfo(
-            VkBool32 enableDepthTest,
-            VkBool32 enableDepthWrite,
-            VkBool32 enableDepthBoundsTest,
-            VkBool32 enableStencilTest,
-            VkCompareOp depthCompareOp)
-    : m_enableDepthTest       (uint16_t(enableDepthTest)),
-      m_enableDepthWrite      (uint16_t(enableDepthWrite)),
-      m_enableDepthBoundsTest (uint16_t(enableDepthBoundsTest)),
-      m_enableStencilTest     (uint16_t(enableStencilTest)),
-      m_depthCompareOp        (uint16_t(depthCompareOp)),
-      m_reserved              (0) { }
-    
-    VkBool32 enableDepthTest() const {
-      return VkBool32(m_enableDepthTest);
-    }
-
-    VkBool32 enableDepthWrite() const {
-      return VkBool32(m_enableDepthWrite);
-    }
-
-    VkBool32 enableDepthBoundsTest() const {
-      return VkBool32(m_enableDepthBoundsTest);
-    }
-
-    VkBool32 enableStencilTest() const {
-      return VkBool32(m_enableStencilTest);
-    }
-
-    VkCompareOp depthCompareOp() const {
-      return VkCompareOp(m_depthCompareOp);
-    }
-
-    void setEnableDepthBoundsTest(VkBool32 enableDepthBoundsTest) {
-      m_enableDepthBoundsTest = VkBool32(enableDepthBoundsTest);
-    }
-
-  private:
-
-    uint16_t m_enableDepthTest        : 1;
-    uint16_t m_enableDepthWrite       : 1;
-    uint16_t m_enableDepthBoundsTest  : 1;
-    uint16_t m_enableStencilTest      : 1;
-    uint16_t m_depthCompareOp         : 3;
-    uint16_t m_reserved               : 9;
-
-  };
-
-
-  /**
-   * \brief Packed stencil op
-   *
-   * Stores various stencil op parameters
-   * for one single face in four bytes.
-   */
-  class DxvkDsStencilOp {
-
-  public:
-
-    DxvkDsStencilOp() = default;
-
-    DxvkDsStencilOp(VkStencilOpState state)
-    : m_failOp      (uint32_t(state.failOp)),
-      m_passOp      (uint32_t(state.passOp)),
-      m_depthFailOp (uint32_t(state.depthFailOp)),
-      m_compareOp   (uint32_t(state.compareOp)),
-      m_reserved    (0),
-      m_compareMask (uint32_t(state.compareMask)),
-      m_writeMask   (uint32_t(state.writeMask)) { }
-    
-    VkStencilOpState state() const {
-      VkStencilOpState result;
-      result.failOp      = VkStencilOp(m_failOp);
-      result.passOp      = VkStencilOp(m_passOp);
-      result.depthFailOp = VkStencilOp(m_depthFailOp);
-      result.compareOp   = VkCompareOp(m_compareOp);
-      result.compareMask = m_compareMask;
-      result.writeMask   = m_writeMask;
-      result.reference   = 0;
-      return result;
-    }
-
-  private:
-
-    uint32_t m_failOp                 : 3;
-    uint32_t m_passOp                 : 3;
-    uint32_t m_depthFailOp            : 3;
-    uint32_t m_compareOp              : 3;
-    uint32_t m_reserved               : 4;
-    uint32_t m_compareMask            : 8;
-    uint32_t m_writeMask              : 8;
-
-  };
-
-
-  /**
    * \brief Packed output merger metadata
    *
    * Stores the logic op state in two bytes.
@@ -449,10 +337,12 @@ namespace dxvk {
     DxvkOmInfo() = default;
 
     DxvkOmInfo(
-            VkBool32          enableLogicOp,
-            VkLogicOp         logicOp)
+            VkBool32           enableLogicOp,
+            VkLogicOp          logicOp,
+            VkImageAspectFlags feedbackLoop)
     : m_enableLogicOp (uint16_t(enableLogicOp)),
       m_logicOp       (uint16_t(logicOp)),
+      m_feedbackLoop  (uint16_t(feedbackLoop)),
       m_reserved      (0) { }
     
     VkBool32 enableLogicOp() const {
@@ -463,11 +353,123 @@ namespace dxvk {
       return VkLogicOp(m_logicOp);
     }
 
+    VkImageAspectFlags feedbackLoop() const {
+      return VkImageAspectFlags(m_feedbackLoop);
+    }
+
+    void setFeedbackLoop(VkImageAspectFlags feedbackLoop) {
+      m_feedbackLoop = uint16_t(feedbackLoop);
+    }
+
   private:
 
     uint16_t m_enableLogicOp          : 1;
     uint16_t m_logicOp                : 4;
-    uint16_t m_reserved               : 11;
+    uint16_t m_feedbackLoop           : 2;
+    uint16_t m_reserved               : 9;
+
+  };
+
+
+  /**
+   * \brief Packed render target formats
+   *
+   * Compact representation of depth-stencil and color attachments,
+   * as well as the read-only mask for the depth-stencil attachment,
+   * which needs to be known at pipeline compile time.
+   */
+  class DxvkRtInfo {
+
+  public:
+
+    DxvkRtInfo() = default;
+
+    DxvkRtInfo(
+            uint32_t            colorFormatCount,
+      const VkFormat*           colorFormats,
+            VkFormat            depthStencilFormat,
+            VkImageAspectFlags  depthStencilReadOnlyAspects)
+    : m_packedData(0ull) {
+      m_packedData |= encodeDepthStencilFormat(depthStencilFormat);
+      m_packedData |= encodeDepthStencilAspects(depthStencilReadOnlyAspects);
+
+      for (uint32_t i = 0; i < colorFormatCount; i++)
+        m_packedData |= encodeColorFormat(colorFormats[i], i);
+    }
+
+    VkFormat getColorFormat(uint32_t index) const {
+      return decodeColorFormat(m_packedData, index);
+    }
+
+    VkFormat getDepthStencilFormat() const {
+      return decodeDepthStencilFormat(m_packedData);
+    }
+
+    VkImageAspectFlags getDepthStencilReadOnlyAspects() const {
+      return decodeDepthStencilAspects(m_packedData);
+    }
+
+  private:
+
+    uint64_t m_packedData;
+
+    static uint64_t encodeDepthStencilAspects(VkImageAspectFlags aspects) {
+      return uint64_t(aspects) << 61;
+    }
+
+    static uint64_t encodeDepthStencilFormat(VkFormat format) {
+      return format
+        ? (uint64_t(format) - uint64_t(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)) << 56
+        : (uint64_t(0));
+    }
+
+    static uint64_t encodeColorFormat(VkFormat format, uint32_t index) {
+      uint64_t value = 0u;
+
+      for (const auto& p : s_colorFormatRanges) {
+        if (format >= p.first && format <= p.second) {
+          value += uint32_t(format) - uint32_t(p.first);
+          break;
+        }
+
+        value += uint32_t(p.second) - uint32_t(p.first) + 1u;
+      }
+
+      return value << (7 * index);
+    }
+
+    static VkImageAspectFlags decodeDepthStencilAspects(uint64_t value) {
+      return VkImageAspectFlags((value >> 61) & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+    }
+
+    static VkFormat decodeDepthStencilFormat(uint64_t value) {
+      value = (value >> 56) & 0x1F;
+
+      return value
+        ? VkFormat(value + uint64_t(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32))
+        : VkFormat(VK_FORMAT_UNDEFINED);
+    }
+
+    static VkFormat decodeColorFormat(uint64_t value, uint32_t index) {
+      value = (value >> (7 * index)) & 0x7F;
+
+      for (const auto& p : s_colorFormatRanges) {
+        uint32_t rangeSize = uint32_t(p.second) - uint32_t(p.first) + 1u;
+
+        if (value < rangeSize)
+          return VkFormat(uint32_t(p.first) + uint32_t(value));
+
+        value -= rangeSize;
+      }
+
+      return VK_FORMAT_UNDEFINED;
+    }
+
+    static constexpr std::array<std::pair<VkFormat, VkFormat>, 3> s_colorFormatRanges = {{
+      { VK_FORMAT_UNDEFINED,                  VK_FORMAT_E5B9G9R9_UFLOAT_PACK32  },  /*   0 - 123 */
+      { VK_FORMAT_A4R4G4B4_UNORM_PACK16,      VK_FORMAT_A4B4G4R4_UNORM_PACK16   },  /* 124 - 125 */
+      { VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR,  VK_FORMAT_A8_UNORM_KHR            },  /* 126 - 127 */
+    }};
 
   };
 
@@ -628,43 +630,57 @@ namespace dxvk {
    */
   struct alignas(32) DxvkGraphicsPipelineStateInfo {
     DxvkGraphicsPipelineStateInfo() {
-      std::memset(this, 0, sizeof(*this));
+      std::memset((void *)this, 0, sizeof(*this));
     }
 
     DxvkGraphicsPipelineStateInfo(const DxvkGraphicsPipelineStateInfo& other) {
-      std::memcpy(this, &other, sizeof(*this));
+      std::memcpy((void *)this, &other, sizeof(*this));
     }
     
     DxvkGraphicsPipelineStateInfo& operator = (const DxvkGraphicsPipelineStateInfo& other) {
-      std::memcpy(this, &other, sizeof(*this));
+      std::memcpy((void *)this, &other, sizeof(*this));
       return *this;
     }
     
-    bool operator == (const DxvkGraphicsPipelineStateInfo& other) const {
+    bool eq(const DxvkGraphicsPipelineStateInfo& other) const {
       return bit::bcmpeq(this, &other);
     }
 
-    bool operator != (const DxvkGraphicsPipelineStateInfo& other) const {
-      return !bit::bcmpeq(this, &other);
+    size_t hash() const {
+      auto src = reinterpret_cast<const unsigned char*>(this);
+      return size_t(bit::fnv1a_hash(src, sizeof(*this)));
     }
 
-    bool useDynamicStencilRef() const {
-      return ds.enableStencilTest();
-    }
-
-    bool useDynamicDepthBias() const {
-      return rs.depthBiasEnable();
+    bool useDynamicDepthTest() const {
+      return rt.getDepthStencilFormat();
     }
 
     bool useDynamicDepthBounds() const {
-      return ds.enableDepthBoundsTest();
+      return rt.getDepthStencilFormat();
+    }
+
+    bool useDynamicStencilTest() const {
+      auto format = rt.getDepthStencilFormat();
+      return format && (lookupFormatInfo(format)->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT);
+    }
+
+    bool useDynamicVertexStrides() const {
+      if (!il.bindingCount())
+        return false;
+
+      bool result = true;
+
+      for (uint32_t i = 0; i < il.bindingCount() && result; i++)
+        result = !ilBindings[i].stride();
+
+      return result;
     }
 
     bool useDynamicBlendConstants() const {
       bool result = false;
       
       for (uint32_t i = 0; i < MaxNumRenderTargets && !result; i++) {
-        result |= omBlend[i].blendEnable()
+        result |= rt.getColorFormat(i) && omBlend[i].blendEnable()
          && (util::isBlendConstantBlendFactor(omBlend[i].srcColorBlendFactor())
           || util::isBlendConstantBlendFactor(omBlend[i].dstColorBlendFactor())
           || util::isBlendConstantBlendFactor(omBlend[i].srcAlphaBlendFactor())
@@ -673,17 +689,54 @@ namespace dxvk {
 
       return result;
     }
-    
-    DxvkBindingMask         bsBindingMask;
+
+    bool useDualSourceBlending() const {
+      return omBlend[0].blendEnable() && (
+        util::isDualSourceBlendFactor(omBlend[0].srcColorBlendFactor()) ||
+        util::isDualSourceBlendFactor(omBlend[0].dstColorBlendFactor()) ||
+        util::isDualSourceBlendFactor(omBlend[0].srcAlphaBlendFactor()) ||
+        util::isDualSourceBlendFactor(omBlend[0].dstAlphaBlendFactor()));
+    }
+
+    bool useSampleLocations() const {
+      return ms.sampleCount() != VK_SAMPLE_COUNT_1_BIT
+          && rs.sampleCount() == VK_SAMPLE_COUNT_1_BIT;
+    }
+
+    bool writesRenderTarget(
+            uint32_t                        target) const {
+      if (!omBlend[target].colorWriteMask())
+        return false;
+
+      VkFormat rtFormat = rt.getColorFormat(target);
+      return rtFormat != VK_FORMAT_UNDEFINED;
+    }
+
+    VkSampleCountFlagBits determineRasterSamples(bool allowOverride) const {
+      auto msCount = ms.sampleCount();
+      auto rsCount = rs.sampleCount();
+
+      // If there are any render targets bound, we generally want to use that
+      // sample count. If the device supports it, we may potentially use more
+      // rasterization samples.
+      if (msCount && (msCount >= rsCount || !allowOverride))
+        return VkSampleCountFlagBits(msCount);
+
+      if (rsCount)
+        return VkSampleCountFlagBits(rsCount);
+
+      // Fallback if both are 0 for whatever reason.
+      return VK_SAMPLE_COUNT_1_BIT;
+    }
+
+
     DxvkIaInfo              ia;
     DxvkIlInfo              il;
     DxvkRsInfo              rs;
     DxvkMsInfo              ms;
-    DxvkDsInfo              ds;
     DxvkOmInfo              om;
+    DxvkRtInfo              rt;
     DxvkScInfo              sc;
-    DxvkDsStencilOp         dsFront;
-    DxvkDsStencilOp         dsBack;
     DxvkOmAttachmentSwizzle omSwizzle         [DxvkLimits::MaxNumRenderTargets];
     DxvkOmAttachmentBlend   omBlend           [DxvkLimits::MaxNumRenderTargets];
     DxvkIlAttribute         ilAttributes      [DxvkLimits::MaxNumVertexAttributes];
@@ -696,28 +749,242 @@ namespace dxvk {
    */
   struct alignas(32) DxvkComputePipelineStateInfo {
     DxvkComputePipelineStateInfo() {
-      std::memset(this, 0, sizeof(*this));
+      std::memset((void *)this, 0, sizeof(*this));
     }
 
     DxvkComputePipelineStateInfo(const DxvkComputePipelineStateInfo& other) {
-      std::memcpy(this, &other, sizeof(*this));
+      std::memcpy((void *)this, &other, sizeof(*this));
     }
     
     DxvkComputePipelineStateInfo& operator = (const DxvkComputePipelineStateInfo& other) {
-      std::memcpy(this, &other, sizeof(*this));
+      std::memcpy((void *)this, &other, sizeof(*this));
       return *this;
     }
     
-    bool operator == (const DxvkComputePipelineStateInfo& other) const {
+    bool eq(const DxvkComputePipelineStateInfo& other) const {
       return bit::bcmpeq(this, &other);
     }
-
-    bool operator != (const DxvkComputePipelineStateInfo& other) const {
-      return !bit::bcmpeq(this, &other);
-    }
     
-    DxvkBindingMask         bsBindingMask;
+    size_t hash() const {
+      auto src = reinterpret_cast<const unsigned char*>(this);
+      return size_t(bit::fnv1a_hash(src, sizeof(*this)));
+    }
+
     DxvkScInfo              sc;
+  };
+
+
+  /**
+   * \brief Pipeline state look-up table
+   *
+   * Provides a thread-safe, adaptive data structure for pipeline variants.
+   * Look-up and insertion are expected to be O(log n).
+   */
+  template<typename K, typename V>
+  class DxvkPipelineVariantTable {
+    static constexpr size_t LayerBits = 5u;
+    static constexpr size_t LayerSize = 1u << LayerBits;
+
+    static constexpr uint32_t HashThreshold = 4u;
+  public:
+
+    ~DxvkPipelineVariantTable() {
+      iter(m_table, [] (Entry* e) { delete e; });
+    }
+
+    V* find(const K& k) const {
+      // If the number of variants is small, avoid computing the
+      // state hash since that is somewhat expensive to do
+      uint32_t mask = m_table.mask.load(std::memory_order_acquire);
+
+      bool useSimple = !(mask & (mask - 1u));
+
+      if (!useSimple)
+        useSimple = bit::popcnt(mask) < HashThreshold;
+
+      if (likely(useSimple)) {
+        for (auto index : bit::BitMask(mask)) {
+          // If more that one level is present, we need to consider
+          // those as well, but we can only do that on the hash path.
+          auto e = m_table.entries[index].load(std::memory_order_acquire);
+          useSimple = useSimple && !e->table.mask.load(std::memory_order_relaxed);
+
+          // Scan entries with the same hash
+          while (e) {
+            if (e->key.eq(k))
+              return &e->value;
+
+            e = e->next.load(std::memory_order_acquire);
+          }
+        }
+
+        if (likely(useSimple))
+          return nullptr;
+      }
+
+      // Compute hash and traverse entries
+      size_t hash = k.hash();
+      size_t shift = 0u;
+
+      const Table* table = &m_table;
+
+      while (true) {
+        size_t index = computeListIndex(hash, shift);
+        shift += LayerBits;
+
+        auto e = table->entries[index].load(std::memory_order_acquire);
+
+        if (!e)
+          break;
+
+        // Fetch next table from list head
+        // and ensure that the hash matches
+        table = &e->table;
+
+        if (e->hash != hash)
+          continue;
+
+        // Scan entries with the same hash
+        while (e) {
+          if (e->key.eq(k))
+            return &e->value;
+
+          e = e->next.load(std::memory_order_acquire);
+        }
+      }
+
+      // No pipeline found
+      return nullptr;
+    }
+
+    template<typename... Args>
+    V* add(const K& k, Args&&... args) {
+      size_t hash = k.hash();
+
+      // Try to insert the new entry into the top-level look-up table.
+      // If the given entry is already set, try the next level.
+      Entry* entry = new Entry(k, hash, std::forward<Args>(args)...);
+      Table* table = &m_table;
+      Entry* target = nullptr;
+
+      size_t index = -1;
+      size_t shift = 0u;
+
+      while (!target) {
+        index = computeListIndex(hash, shift);
+
+        // If this succeeds, this is the first entry at the given index
+        if (table->entries[index].compare_exchange_strong(target, entry,
+            std::memory_order_release, std::memory_order_acquire))
+          break;
+
+        // Check if there is a hash collision
+        if (target->hash == hash)
+          break;
+
+        table = &target->table;
+        target = nullptr;
+
+        shift += LayerBits;
+      }
+
+      if (target) {
+        // The new entry has the same hash as the target entry, so
+        // just append it to the linked list. This should be rare.
+        while (true) {
+          Entry* next = nullptr;
+
+          if (target->next.compare_exchange_strong(next, entry,
+              std::memory_order_release, std::memory_order_acquire))
+            break;
+
+          target = next;
+        }
+      } else {
+        // Update mask now that the corresponding entry is non-null
+        table->mask.fetch_or(1u << index, std::memory_order_release);
+      }
+
+      return &entry->value;
+    }
+
+    template<typename Fn>
+    void forEach(const Fn& fn) const {
+      iter(m_table, [&] (Entry* e) { fn(e->value); });
+    }
+
+  private:
+
+    struct Entry;
+
+    struct Table {
+      std::array<std::atomic<Entry*>, LayerSize> entries = { };
+      std::atomic<uint32_t> mask = { 0u };
+    };
+
+    struct Entry {
+      template<typename... Args>
+      Entry(const K& k, size_t h, Args&&... args)
+      : key(k), hash(h), value(std::forward<Args>(args)...) { }
+
+      K       key   = { };
+      size_t  hash  = 0u;
+      V       value = { };
+      Table   table = { };
+
+      std::atomic<Entry*> next = { nullptr };
+    };
+
+    Table m_table;
+
+    template<typename Fn>
+    static void iter(const Table& table, const Fn& fn) {
+      uint32_t mask = table.mask.load(std::memory_order_acquire);
+
+      for (auto index : bit::BitMask(mask)) {
+        Entry* e = table.entries[index].load(std::memory_order_relaxed);
+
+        // Recurse first so that the function can be used for destruction.
+        // Only the first entry in each list can have a sub-table.
+        if (e->table.mask.load(std::memory_order_relaxed))
+          iter(e->table, fn);
+
+        while (e) {
+          Entry* next = e->next.load(std::memory_order_acquire);
+          fn(e);
+          e = next;
+        }
+      }
+    }
+
+    static size_t computeListIndex(size_t hash, size_t shift) {
+      // Swap bytes to ensure that high bits of the hash contribute to the index.
+      // This is useful since hashes often only differ in the high 32 bits.
+      if constexpr (sizeof(size_t) == sizeof(uint64_t)) {
+        uint64_t index = hash;
+
+        index = ((index >> 56u) & 0x00000000000000ffull)
+              | ((index >> 40u) & 0x000000000000ff00ull)
+              | ((index >> 24u) & 0x0000000000ff0000ull)
+              | ((index >>  8u) & 0x00000000ff000000ull)
+              | ((index <<  8u) & 0x000000ff00000000ull)
+              | ((index << 24u) & 0x0000ff0000000000ull)
+              | ((index << 40u) & 0x00ff000000000000ull)
+              | ((index << 56u) & 0xff00000000000000ull);
+
+        return size_t((index + hash) >> shift) % LayerSize;
+      } else {
+        uint32_t index = hash;
+
+        index = ((index >> 24u) & 0x000000ffu)
+              | ((index >>  8u) & 0x0000ff00u)
+              | ((index <<  8u) & 0x00ff0000u)
+              | ((index << 24u) & 0xff000000u);
+
+        return size_t((index + hash) >> shift) % LayerSize;
+      }
+    }
+
   };
 
 }

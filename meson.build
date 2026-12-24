@@ -1,109 +1,238 @@
-project('dxvk', ['c', 'cpp'], version : 'v1.7.2', meson_version : '>= 0.46')
+project('dxvk', ['c', 'cpp'], version : '3.2.1', meson_version : '>= 0.58', default_options : [ 'cpp_std=c++17', 'b_vscrt=static_from_buildtype', 'warning_level=2' ])
 
+pkg = import('pkgconfig')
 cpu_family = target_machine.cpu_family()
+platform   = target_machine.system()
+fs = import('fs')
 
-add_project_arguments('-DNOMINMAX', language : 'cpp')
+cpp = meson.get_compiler('cpp')
+cc = meson.get_compiler('c')
+dxvk_is_msvc = cpp.get_argument_syntax() == 'msvc'
 
-dxvk_compiler = meson.get_compiler('cpp')
-dxvk_msvc=dxvk_compiler.get_id() == 'msvc'
-# c++17 was added in 15.3, older version needs c++latest
-if dxvk_compiler.get_id() == 'msvc' and dxvk_compiler.version().version_compare('<15.3')
-  dxvk_cpp_std='c++latest'
-else
-  dxvk_cpp_std='c++17'
+compiler_args = [
+  '-msse',
+  '-msse2',
+  '-msse3',
+  '-mfpmath=sse',
+  '-Wimplicit-fallthrough',
+  # gcc
+  '-Wno-missing-field-initializers',
+  '-Wno-unused-parameter',
+  '-Wno-misleading-indentation',
+  '-Wno-cast-function-type', # Needed for GetProcAddress.
+  # clang
+  '-Wno-unused-private-field',
+  '-Wno-microsoft-exception-spec',
+  '-Wno-extern-c-compat',
+  '-Wno-unused-const-variable',
+  '-Wno-missing-braces',
+]
+
+link_args = []
+
+if get_option('build_id')
+  link_args += [
+    '-Wl,--build-id',
+  ]
 endif
 
-if dxvk_compiler.get_id() == 'msvc'
-  add_project_arguments('/std:' + dxvk_cpp_std, language : 'cpp')
+dxvk_include_dirs = ['./include']
+if fs.is_dir('./include/vulkan/include')
+  dxvk_include_dirs += ['./include/vulkan/include']
+elif not cpp.check_header('vulkan/vulkan.h')
+  error('Missing Vulkan-Headers')
+endif
+if fs.is_dir('./include/spirv/include')
+  dxvk_include_dirs += ['./include/spirv/include']
+elif not cpp.check_header('spirv/unified1/spirv.hpp')
+  error('Missing SPIRV-Headers')
 endif
 
-if dxvk_compiler.get_id() == 'clang'
-  if dxvk_compiler.has_argument('-Wno-unused-private-field')
-    add_project_arguments('-Wno-unused-private-field', language: 'cpp')
-  endif
-  if dxvk_compiler.has_argument('-Wno-microsoft-exception-spec')
-    add_project_arguments('-Wno-microsoft-exception-spec', language: 'cpp')
-  endif
-endif
+dep_displayinfo = dependency('libdisplay-info',
+  fallback:         ['libdisplay-info', 'di_dep'],
+  default_options:  ['default_library=static', 'pnp-ids=auto', 'tools=disabled'])
 
-dxvk_include_path = include_directories('./include')
+if platform == 'windows'
+  dxvk_so_version = {'name_prefix': ''}
 
-if (cpu_family == 'x86_64')
-  dxvk_library_path = meson.source_root() + '/lib'
-else
-  dxvk_library_path = meson.source_root() + '/lib32'
-endif
+  compiler_args += [
+    '-DNOMINMAX',
+    '-D_WIN32_WINNT=0xa00',
+  ]
 
-dxvk_extradep = [ ]
+  if not dxvk_is_msvc
+    link_args += [
+      '-static',
+      '-static-libgcc',
+      '-static-libstdc++',
+      # We need to set the section alignment for debug symbols to
+      # work properly as well as avoiding a memcpy from the Wine loader.
+      '-Wl,--file-alignment=4096',
+    ]
 
-if dxvk_compiler.get_id() == 'msvc'
-  wrc = find_program('rc')
-else
-  if cpu_family == 'x86_64'
-    wrc = find_program('x86_64-w64-mingw32-windres')
-  elif cpu_family == 'x86'
-    wrc = find_program('i686-w64-mingw32-windres')
+    # Follow PE standards with 8 character name sections, some software that
+    # inspects our DLLs may otherwise crash. For dwarf2 symbols to work we
+    # need to keep the mingw defaults.
+    if not get_option('debug')
+      link_args += [
+        '-Wl,--disable-long-section-names',
+      ]
+    endif
+
+    # Wine's built-in back traces only work with dwarf4 symbols
+    if get_option('debug')
+      compiler_args += [
+        '-gdwarf-4',
+      ]
+    endif
+
+    if cpu_family == 'x86'
+      # Enable stdcall fixup on 32-bit
+      link_args += [
+        '-Wl,--enable-stdcall-fixup',
+        '-Wl,--kill-at',
+      ]
+      # Fix stack alignment issues with mingw on 32-bit
+      compiler_args += [
+        '-mpreferred-stack-boundary=2'
+      ]
+    endif
   else
-    error('Unsupported target architecture')
+    # setup file alignment + enable PDB output for MSVC builds
+    # PDBs are useful for Windows consumers of DXVK 
+    compiler_args += [
+      '/Z7'
+    ]
+    link_args += [
+      '/FILEALIGN:4096',
+      '/DEBUG:FULL'
+    ]
   endif
-endif
 
-if cpu_family == 'x86'
-  if dxvk_compiler.has_link_argument('-Wl,--add-stdcall-alias')
-    add_global_link_arguments('-Wl,--add-stdcall-alias', language: 'cpp')
+  lib_d3d9    = cpp.find_library('d3d9')
+  lib_d3d11   = cpp.find_library('d3d11')
+  lib_dxgi    = cpp.find_library('dxgi')
+  lib_gdi32   = cpp.find_library('gdi32')
+  lib_version = cpp.find_library('version')
+
+  if dxvk_is_msvc
+    res_ext = '.res'
+    wrc = find_program('rc')
+    wrc_generator = generator(wrc,
+      output    : [ '@BASENAME@' + res_ext ],
+      arguments : [ '/fo', '@OUTPUT@', '@INPUT@' ],
+    )
+  else
+    res_ext = '.o'
+    wrc = find_program('windres')
+    wrc_generator = generator(wrc,
+      output    : [ '@BASENAME@' + res_ext ],
+      arguments : [ '-i', '@INPUT@', '-o', '@OUTPUT@' ],
+    )
   endif
-  if dxvk_compiler.has_link_argument('-Wl,--enable-stdcall-fixup')
-    add_global_link_arguments('-Wl,--enable-stdcall-fixup', language: 'cpp')
-  endif
-endif
 
-lib_vulkan  = dxvk_compiler.find_library('vulkan-1', dirs : dxvk_library_path)
-lib_d3d9    = dxvk_compiler.find_library('d3d9')
-lib_d3d11   = dxvk_compiler.find_library('d3d11')
-lib_dxgi    = dxvk_compiler.find_library('dxgi')
-lib_d3dcompiler_43 = dxvk_compiler.find_library('d3dcompiler_43', dirs : dxvk_library_path)
-
-if dxvk_compiler.get_id() == 'msvc'
-  lib_d3dcompiler_47 = dxvk_compiler.find_library('d3dcompiler')
+  dxvk_name_prefix = ''
+  compiler_args += ['-DDXVK_WSI_WIN32']
 else
-  lib_d3dcompiler_47 = dxvk_compiler.find_library('d3dcompiler_47')
+  dxvk_abi_version = '0'
+  dxvk_version_raw = meson.project_version().strip('v').split('.')
+  dxvk_version = [ dxvk_version_raw[0] ]
+  foreach i : [ 1, 2 ]
+    padded = dxvk_version_raw[i]
+    if padded.to_int() < 10
+      padded = '0' + padded
+    endif
+    dxvk_version += [ padded ]
+  endforeach
+  dxvk_so_version = {'version': dxvk_abi_version + '.' + dxvk_version[0] + dxvk_version[1] + dxvk_version[2]}
+
+  wrc           = find_program('touch')
+  wrc_generator = generator(wrc, output : [ '@BASENAME@_ignored.h' ], arguments : [ '@OUTPUT@' ] )
+
+  dxvk_include_dirs += [
+    './include/native',
+    './include/native/windows',
+    './include/native/directx'
+  ]
+
+  lib_sdl3 = dependency('sdl3', required: get_option('native_sdl3'))
+  lib_sdl2 = dependency('sdl2', required: get_option('native_sdl2'))
+  lib_glfw = dependency('glfw3', required: get_option('native_glfw'))
+  if lib_sdl3.found()
+    compiler_args += ['-DDXVK_WSI_SDL3']
+  endif
+  if lib_sdl2.found()
+    compiler_args += ['-DDXVK_WSI_SDL2']
+  endif
+  if lib_glfw.found()
+    compiler_args += ['-DDXVK_WSI_GLFW']
+  endif
+  if get_option('native_xcb').allowed()
+    compiler_args += ['-DDXVK_WSI_XCB']
+  endif
+  if get_option('native_wayland').allowed()
+    compiler_args += ['-DDXVK_WSI_WAYLAND']
+  endif
+  
+  dxvk_name_prefix = 'dxvk_'
+  dxvk_pkg_prefix = 'dxvk-'
+
+  link_args += [
+    '-static-libgcc',
+    '-static-libstdc++',
+  ]
 endif
+
+dxbc_spirv = subproject('dxbc-spirv')
+dxbc_spirv_dep = dxbc_spirv.get_variable('dxbc_spv_dep')
+
+dxvk_include_path = include_directories(dxvk_include_dirs)
+
+add_project_arguments(cpp.get_supported_arguments(compiler_args), language: 'cpp')
+add_project_arguments(cc.get_supported_arguments(compiler_args), language: 'c')
+add_project_link_arguments(cpp.get_supported_link_arguments(link_args), language: 'cpp')
+add_project_link_arguments(cc.get_supported_link_arguments(link_args), language: 'c')
 
 exe_ext = ''
-dll_ext = ''
-
-if dxvk_compiler.get_id() == 'msvc'
-  res_ext = '.res'
-else
-  res_ext = '.o'
-endif
-
 def_spec_ext = '.def'
 
-glsl_compiler = find_program('glslangValidator')
-glsl_generator = generator(glsl_compiler,
-  output    : [ '@BASENAME@.h' ],
-  arguments : [ '-V', '--vn', '@BASENAME@', '@INPUT@', '-o', '@OUTPUT@' ])
-
-if dxvk_compiler.get_id() == 'msvc'
-  wrc_generator = generator(wrc,
-  output    : [ '@BASENAME@' + res_ext ],
-  arguments : [ '/fo', '@OUTPUT@', '@INPUT@' ])
-else
-  wrc_generator = generator(wrc,
-  output    : [ '@BASENAME@' + res_ext ],
-  arguments : [ '-i', '@INPUT@', '-o', '@OUTPUT@' ])
+glsl_compiler = find_program('glslang', 'glslangValidator')
+glsl_args = [
+  '--quiet',
+  '--target-env', 'vulkan1.3',
+  '--vn', '@BASENAME@',
+  '--depfile', '@DEPFILE@',
+  '@INPUT@',
+  '-o', '@OUTPUT@',
+]
+if get_option('debug')
+  glsl_args += ['-gVS']
 endif
+glsl_generator = generator(
+  glsl_compiler,
+  output    : [ '@BASENAME@.h' ],
+  depfile   : '@BASENAME@.h.d',
+  arguments : glsl_args,
+)
 
 dxvk_version = vcs_tag(
   command: ['git', 'describe', '--dirty=+'],
   input:  'version.h.in',
-  output: 'version.h')
+  output: 'version.h',
+)
+
+conf_data = configuration_data()
+conf_data.set('BUILD_COMPILER', cpp.get_id())
+conf_data.set('BUILD_COMPILER_VERSION', cpp.version())
+conf_data.set('BUILD_TARGET', cpu_family)
+dxvk_buildenv = configure_file(
+  configuration : conf_data,
+  input:  'buildenv.h.in',
+  output: 'buildenv.h',
+)
+
+if platform != 'windows'
+  subdir('include/native')
+endif
 
 subdir('src')
-
-enable_tests = get_option('enable_tests')
-
-if enable_tests
-  subdir('tests')
-endif

@@ -12,18 +12,22 @@ namespace dxvk {
 
     D3D9Subresource(
             D3D9DeviceEx*           pDevice,
+      const bool                    Extended,
             D3D9CommonTexture*      pTexture,
             UINT                    Face,
             UINT                    MipLevel,
             IDirect3DBaseTexture9*  pBaseTexture,
             IUnknown*               pContainer)
-      : D3D9Resource<Type...>      ( pDevice )
-      , m_container                ( pContainer )
-      , m_baseTexture              ( pBaseTexture )
-      , m_texture                  ( pTexture )
-      , m_face                     ( Face )
-      , m_mipLevel                 ( MipLevel )
-      , m_isSrgbCompatible         ( pTexture->IsSrgbCompatible() ) { }
+    : D3D9Resource<Type...>(pDevice, pTexture->GetPool(), Extended),
+      m_container          (pContainer),
+      m_baseTexture        (pBaseTexture),
+      m_texture            (pTexture),
+      m_face               (Face),
+      m_mipLevel           (MipLevel),
+      m_isSrgbCompatible   (pTexture->IsSrgbCompatible()),
+      m_isNull             (pTexture->IsNull()) {
+
+    }
 
     ~D3D9Subresource() {
       // We own the texture!
@@ -56,72 +60,73 @@ namespace dxvk {
       m_texture->PreLoadSubresource(GetSubresource());
     }
 
-    D3D9CommonTexture* GetCommonTexture() {
+    inline D3D9CommonTexture* GetCommonTexture() {
       return m_texture;
     }
 
-    UINT GetFace() const {
+    inline UINT GetFace() const {
       return m_face;
     }
 
-    UINT GetMipLevel() const {
+    inline UINT GetMipLevel() const {
       return m_mipLevel;
     }
 
-    UINT GetSubresource() const {
+    inline UINT GetSubresource() const {
       return m_texture->CalcSubresource(m_face, m_mipLevel);
     }
 
-    Rc<DxvkImageView> GetImageView(bool Srgb) {
-      Srgb &= m_isSrgbCompatible;
-      Rc<DxvkImageView>& view = m_sampleView.Pick(Srgb);
-
-      if (unlikely(view == nullptr && !IsNull()))
-        view = m_texture->CreateView(m_face, m_mipLevel, VK_IMAGE_USAGE_SAMPLED_BIT, Srgb);
-
-      return view;
-    }
-
-    Rc<DxvkImageView> GetRenderTargetView(bool Srgb) {
-      Srgb &= m_isSrgbCompatible;
+    inline const Rc<DxvkImageView>& GetRenderTargetView(bool Srgb) {
       Rc<DxvkImageView>& view = m_renderTargetView.Pick(Srgb);
 
-      if (unlikely(view == nullptr && !IsNull()))
-        view = m_texture->CreateView(m_face, m_mipLevel, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, Srgb);
+      if (unlikely(!view && !IsNull())) {
+        // The backend will sort out feedback loop layout and usage on its own
+        VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+
+        view = m_texture->CreateView(m_face, m_mipLevel,
+          usage, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          Srgb && m_isSrgbCompatible);
+      }
 
       return view;
     }
 
-    VkImageLayout GetRenderTargetLayout() const {
-      return m_texture->DetermineRenderTargetLayout();
-    }
+    inline const Rc<DxvkImageView>& GetDepthStencilView(bool Writable) {
+      Rc<DxvkImageView>& view = Writable
+        ? m_dsvReadWrite
+        : m_dsvReadOnly;
 
-    Rc<DxvkImageView> GetDepthStencilView() {
-      Rc<DxvkImageView>& view = m_depthStencilView;
+      if (unlikely(!view)) {
+        // The backend will ignore the view layout anyway for images
+        // that have GENERAL (or FEEDBACK_LOOP) as their layout.
+        // Because of that, we don't need to pay special attention here
+        // to whether the image was transitioned because of a feedback loop.
 
-      if (unlikely(view == nullptr))
-        view = m_texture->CreateView(m_face, m_mipLevel, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, false);
+        VkImageUsageFlags usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+
+        VkImageLayout layout = Writable
+          ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+          : VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+
+        view = m_texture->CreateView(m_face, m_mipLevel,
+          usage, layout, false);
+      }
 
       return view;
     }
 
-    VkImageLayout GetDepthStencilLayout(bool write, bool hazardous) const {
-      return m_texture->DetermineDepthStencilLayout(write, hazardous);
+    inline bool IsNull() {
+      return m_isNull;
     }
 
-    bool IsNull() {
-      return m_texture->Desc()->Format == D3D9Format::NULL_FORMAT;
-    }
-
-    IDirect3DBaseTexture9* GetBaseTexture() {
+    inline IDirect3DBaseTexture9* GetBaseTexture() {
       return m_baseTexture;
     }
 
-    void Swap(D3D9Subresource* Other) {
+    inline void Swap(D3D9Subresource* Other) {
       // Only used for swap chain back buffers that don't
       // have a container and all have identical properties
       std::swap(m_texture,          Other->m_texture);
-      std::swap(m_sampleView,       Other->m_sampleView);
       std::swap(m_renderTargetView, Other->m_renderTargetView);
     }
 
@@ -131,13 +136,16 @@ namespace dxvk {
     IDirect3DBaseTexture9*  m_baseTexture;
 
     D3D9CommonTexture*      m_texture;
-    UINT                    m_face;
-    UINT                    m_mipLevel;
 
-    bool                    m_isSrgbCompatible;
-    D3D9ColorView           m_sampleView;
+    UINT                    m_face             : 8;
+    UINT                    m_mipLevel         : 16;
+    UINT                    m_isSrgbCompatible : 1;
+    UINT                    m_isNull           : 1;
+
     D3D9ColorView           m_renderTargetView;
-    Rc<DxvkImageView>       m_depthStencilView;
+
+    Rc<DxvkImageView>       m_dsvReadWrite;
+    Rc<DxvkImageView>       m_dsvReadOnly;
 
   };
 

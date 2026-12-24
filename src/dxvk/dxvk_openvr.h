@@ -5,12 +5,6 @@
 
 #include "dxvk_extension_provider.h"
 
-#ifdef __WINE__
-using SoHandle = void*;
-#else
-using SoHandle = HMODULE;
-#endif
-
 namespace vr {
   class IVRCompositor;
   class IVRSystem;
@@ -35,9 +29,9 @@ namespace dxvk {
 
     std::string_view getName();
 
-    DxvkNameSet getInstanceExtensions();
+    DxvkExtensionList getInstanceExtensions();
 
-    DxvkNameSet getDeviceExtensions(
+    DxvkExtensionList getDeviceExtensions(
             uint32_t      adapterId);
     
     void initInstanceExtensions();
@@ -49,36 +43,39 @@ namespace dxvk {
 
   private:
 
-    std::mutex            m_mutex;
+    dxvk::mutex           m_mutex;
+    HKEY                  m_vr_key     = nullptr;
     vr::IVRCompositor*    m_compositor = nullptr;
-    SoHandle              m_ovrApi     = nullptr;
+    HMODULE               m_ovrApi     = nullptr;
 
+    bool m_no_vr;
     bool m_loadedOvrApi      = false;
     bool m_initializedOpenVr = false;
     bool m_initializedInsExt = false;
     bool m_initializedDevExt = false;
 
-    DxvkNameSet              m_insExtensions;
-    std::vector<DxvkNameSet> m_devExtensions;
+    DxvkExtensionList              m_insExtensions;
+    std::vector<DxvkExtensionList> m_devExtensions;
     
-    DxvkNameSet queryInstanceExtensions() const;
+    DxvkExtensionList queryInstanceExtensions() const;
 
-    DxvkNameSet queryDeviceExtensions(
-            VkPhysicalDevice          adapter) const;
+    DxvkExtensionList queryDeviceExtensions(
+            Rc<DxvkAdapter>           adapter) const;
 
-    DxvkNameSet parseExtensionList(
+    DxvkExtensionList parseExtensionList(
       const std::string&              str) const;
     
     vr::IVRCompositor* getCompositor();
 
     void shutdown();
 
-    SoHandle loadLibrary();
+    HMODULE loadLibrary();
 
     void freeLibrary();
 
     void* getSym(const char* sym);
-    
+
+    bool waitVrKeyReady() const;
   };
 
   extern VrInstance g_vrInstance;

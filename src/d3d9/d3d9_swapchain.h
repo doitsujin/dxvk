@@ -6,34 +6,71 @@
 
 #include "../dxvk/hud/dxvk_hud.h"
 
+#include "../dxvk/dxvk_swapchain_blitter.h"
+
 #include "../util/sync/sync_signal.h"
+
+#include "../wsi/wsi_window.h"
+#include "../wsi/wsi_monitor.h"
 
 #include <vector>
 
 namespace dxvk {
 
   class D3D9Surface;
+  class D3D9SwapChainEx;
 
-  /**
-   * \brief Gamma control point
-   * 
-   * Control points are stored as normalized
-   * 16-bit unsigned integer values that will
-   * be converted back to floats in the shader.
-   */
-  struct D3D9_VK_GAMMA_CP {
-    uint16_t R, G, B, A;
+  class D3D9VkExtSwapchain final : public ID3D9VkExtSwapchain {
+  public:
+    D3D9VkExtSwapchain(D3D9SwapChainEx *pSwapChain);
+
+    ULONG STDMETHODCALLTYPE AddRef();
+
+    ULONG STDMETHODCALLTYPE Release();
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(
+            REFIID                  riid,
+            void**                  ppvObject);
+
+    BOOL STDMETHODCALLTYPE CheckColorSpaceSupport(
+            VkColorSpaceKHR           ColorSpace);
+
+    HRESULT STDMETHODCALLTYPE SetColorSpace(
+            VkColorSpaceKHR           ColorSpace);
+
+    HRESULT STDMETHODCALLTYPE SetHDRMetaData(
+      const VkHdrMetadataEXT          *pHDRMetadata);
+
+    HRESULT STDMETHODCALLTYPE GetCurrentOutputDesc(
+            D3D9VkExtOutputMetadata   *pOutputDesc);
+
+    void STDMETHODCALLTYPE UnlockAdditionalFormats();
+
+  private:
+    D3D9SwapChainEx *m_swapchain;
+  };
+
+  struct D3D9WindowContext {
+    Rc<Presenter>                  presenter;
+
+    uint64_t                       frameId = D3D9DeviceEx::MaxFrameLatency;
+    Rc<sync::Fence>                frameLatencySignal;
+
+    uint32_t                       deviceResetCounter = 0u;
   };
 
   using D3D9SwapChainExBase = D3D9DeviceChild<IDirect3DSwapChain9Ex>;
   class D3D9SwapChainEx final : public D3D9SwapChainExBase {
     static constexpr uint32_t NumControlPoints = 256;
+
+    friend class D3D9VkExtSwapchain;
   public:
 
     D3D9SwapChainEx(
             D3D9DeviceEx*          pDevice,
             D3DPRESENT_PARAMETERS* pPresentParams,
-      const D3DDISPLAYMODEEX*      pFullscreenDisplayMode);
+      const D3DDISPLAYMODEEX*      pFullscreenDisplayMode,
+            D3D9Adapter*           pAdapter);
 
     ~D3D9SwapChainEx();
 
@@ -45,6 +82,10 @@ namespace dxvk {
             HWND     hDestWindowOverride,
       const RGNDATA* pDirtyRegion,
             DWORD    dwFlags);
+
+#ifdef _WIN32
+    HRESULT PresentImageGDI(HWND Window);
+#endif
 
     HRESULT STDMETHODCALLTYPE GetFrontBufferData(IDirect3DSurface9* pDestSurface);
 
@@ -65,7 +106,7 @@ namespace dxvk {
 
     HRESULT STDMETHODCALLTYPE GetDisplayModeEx(D3DDISPLAYMODEEX* pMode, D3DDISPLAYROTATION* pRotation);
 
-    void    Reset(
+    HRESULT Reset(
             D3DPRESENT_PARAMETERS* pPresentParams,
             D3DDISPLAYMODEEX*      pFullscreenDisplayMode);
 
@@ -79,11 +120,25 @@ namespace dxvk {
 
     void    Invalidate(HWND hWindow);
 
+    void SetCursorTexture(UINT Width, UINT Height, uint8_t* pCursorBitmap);
+
+    void SetCursorPosition(int32_t X, int32_t Y, UINT Width, UINT Height);
+
     HRESULT SetDialogBoxMode(bool bEnableDialogs);
 
     D3D9Surface* GetBackBuffer(UINT iBackBuffer);
 
     const D3DPRESENT_PARAMETERS* GetPresentParams() const { return &m_presentParams; }
+
+    D3D9Adapter* GetAdapter() const { return m_adapter; }
+
+    bool IsGroupSubordinate() const;
+
+    void SyncFrameLatency();
+
+    void DestroyBackBuffers();
+
+    bool UpdateWindowCtx();
 
   private:
 
@@ -92,137 +147,114 @@ namespace dxvk {
       Gamma = 1,
     };
 
-    
-    struct WindowState {
-      LONG style   = 0;
-      LONG exstyle = 0;
-      RECT rect    = { 0, 0, 0, 0 };
-    };
+    D3DPRESENT_PARAMETERS     m_presentParams;
+    D3DGAMMARAMP              m_ramp;
 
-    D3DPRESENT_PARAMETERS   m_presentParams;
-    D3DGAMMARAMP            m_ramp;
+    Rc<DxvkDevice>            m_device;
+    Rc<DxvkSwapchainBlitter>  m_blitter;
 
-    Rc<DxvkDevice>          m_device;
-    Rc<DxvkContext>         m_context;
+    Rc<hud::Hud>              m_hud;
 
-    Rc<vk::Presenter>       m_presenter;
+    std::unordered_map<
+      HWND,
+      D3D9WindowContext>      m_presenters;
 
-    Rc<DxvkShader>          m_vertShader;
-    Rc<DxvkShader>          m_fragShader;
-
-    Rc<DxvkSampler>         m_samplerFitting;
-    Rc<DxvkSampler>         m_samplerScaling;
-
-    Rc<DxvkSampler>         m_gammaSampler;
-    Rc<DxvkImage>           m_gammaTexture;
-    Rc<DxvkImageView>       m_gammaTextureView;
-
-    Rc<DxvkImage>           m_resolveImage;
-    Rc<DxvkImageView>       m_resolveImageView;
-
-    Rc<hud::Hud>            m_hud;
-
-    DxvkInputAssemblyState  m_iaState;
-    DxvkRasterizerState     m_rsState;
-    DxvkMultisampleState    m_msState;
-    DxvkDepthStencilState   m_dsState;
-    DxvkLogicOpState        m_loState;
-    DxvkBlendMode           m_blendMode;
+    D3D9WindowContext*        m_wctx = nullptr;
 
     std::vector<Com<D3D9Surface, false>> m_backBuffers;
-    
-    RECT                    m_srcRect;
-    RECT                    m_dstRect;
 
-    DxvkSubmitStatus        m_presentStatus;
+    RECT                      m_srcRect;
+    RECT                      m_dstRect;
+    VkExtent2D                m_swapchainExtent = { 0u, 0u };
+    bool                      m_partialCopy = false;
 
-    std::vector<Rc<DxvkImageView>> m_imageViews;
+    uint32_t                  m_frameLatencyCap = 0;
 
+    HWND                      m_window   = nullptr;
+    HMONITOR                  m_monitor  = nullptr;
 
-    uint64_t                m_frameId           = D3D9DeviceEx::MaxFrameLatency;
-    uint32_t                m_frameLatencyCap   = 0;
-    Rc<sync::Fence>         m_frameLatencySignal;
+    D3D9Adapter*              m_adapter  = nullptr;
 
-    bool                    m_dirty    = true;
-    bool                    m_vsync    = true;
+    wsi::DxvkWindowState      m_windowState;
 
-    bool                    m_dialog;
-    bool                    m_lastDialog = false;
+    double                    m_targetFrameRate = 0.0;
 
-    HWND                    m_window   = nullptr;
-    HMONITOR                m_monitor  = nullptr;
+    double                    m_displayRefreshRate = 0.0;
+    bool                      m_displayRefreshRateDirty = true;
 
-    WindowState             m_windowState;
+    bool                      m_warnedAboutGDIFallback = false;
+
+    VkColorSpaceKHR           m_colorspace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+
+    Rc<hud::HudClientApiItem> m_apiHud;
+
+    std::optional<VkHdrMetadataEXT> m_hdrMetadata;
+
+    D3D9VkExtSwapchain m_swapchainExt;
 
     void PresentImage(UINT PresentInterval);
 
-    void SubmitPresent(const vk::PresenterSync& Sync, uint32_t FrameId);
+    Rc<Presenter> CreatePresenter(
+            HWND                Window,
+            Rc<sync::Signal>    Signal);
 
-    void SynchronizePresent();
+    HRESULT CreateBackBuffers(
+            uint32_t            NumBackBuffers,
+            DWORD               Flags);
 
-    void RecreateSwapChain(
-        BOOL                      Vsync);
-
-    void CreatePresenter();
-
-    void CreateRenderTargetViews();
-
-    void DestroyBackBuffers();
-
-    void CreateBackBuffers(
-            uint32_t            NumBackBuffers);
-
-    void CreateGammaTexture(
-            UINT                NumControlPoints,
-      const D3D9_VK_GAMMA_CP*   pControlPoints);
-
-    void DestroyGammaTexture();
-
-    void CreateHud();
-
-    void InitRenderState();
-
-    void InitSamplers();
-
-    void InitShaders();
+    void CreateBlitter();
 
     void InitRamp();
 
+    void UpdateTargetFrameRate(uint32_t SyncInterval);
+
     uint32_t GetActualFrameLatency();
 
-    uint32_t PickFormats(
-            D3D9Format                Format,
-            VkSurfaceFormatKHR*       pDstFormats);
-    
-    uint32_t PickPresentModes(
-            BOOL                      Vsync,
-            VkPresentModeKHR*         pDstModes);
-    
-    uint32_t PickImageCount(
-            UINT                      Preferred);
+    VkSurfaceFormatKHR GetSurfaceFormat();
 
     void NormalizePresentParameters(D3DPRESENT_PARAMETERS* pPresentParams);
+
+    void UpdateWindowedRefreshRate();
 
     HRESULT EnterFullscreenMode(
             D3DPRESENT_PARAMETERS*  pPresentParams,
       const D3DDISPLAYMODEEX*       pFullscreenDisplayMode);
-    
+
     HRESULT LeaveFullscreenMode();
-    
+
     HRESULT ChangeDisplayMode(
             D3DPRESENT_PARAMETERS*  pPresentParams,
       const D3DDISPLAYMODEEX*       pFullscreenDisplayMode);
-    
+
     HRESULT RestoreDisplayMode(HMONITOR hMonitor);
 
-    bool    UpdatePresentRegion(const RECT* pSourceRect, const RECT* pDestRect);
+    void UpdatePresentRegion(const RECT* pSourceRect, const RECT* pDestRect);
+
+    void UpdatePresentParameters();
 
     VkExtent2D GetPresentExtent();
 
-    VkFullScreenExclusiveEXT PickFullscreenMode();
-
     std::string GetApiName();
 
+    bool IsDeviceReset(D3D9WindowContext* wctx);
+
+    const Com<D3D9Surface, false>& GetFrontBuffer() const {
+      // Buffer 0 is the one that gets copied to the Vulkan backbuffer.
+      // We rotate buffers after presenting, so buffer 0 becomes the last buffer in the vector.
+      return m_backBuffers.back();
+    }
+
+    bool SwapWithFrontBuffer() const {
+      if (m_presentParams.SwapEffect == D3DSWAPEFFECT_COPY)
+        return false;
+
+      // Tests show that SWAPEEFFECT_DISCARD with 1 backbuffer in windowed mode behaves identically to SWAPEFFECT_COPY
+      // For SWAPEFFECT_COPY we don't swap buffers but do another blit to the front buffer instead.
+      if (m_presentParams.SwapEffect == D3DSWAPEFFECT_DISCARD && m_presentParams.BackBufferCount == 1 && m_presentParams.Windowed)
+        return false;
+
+      return true;
+    }
   };
 
 }

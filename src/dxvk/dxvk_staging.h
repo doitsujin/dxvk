@@ -3,54 +3,85 @@
 #include <queue>
 
 #include "dxvk_buffer.h"
+#include "dxvk_device.h"
 
 namespace dxvk {
-  
-  class DxvkDevice;
 
   /**
-   * \brief Staging data allocator
+   * \brief Staging buffer statistics
    *
-   * Allocates buffer slices for resource uploads,
-   * while trying to keep the number of allocations
-   * but also the amount of allocated memory low.
+   * Can optionally be used to throttle resource
+   * uploads through the staging buffer.
    */
-  class DxvkStagingDataAlloc {
-    constexpr static VkDeviceSize MaxBufferSize  = 1 << 25; // 32 MiB
-    constexpr static uint32_t     MaxBufferCount = 2;
+  struct DxvkStagingBufferStats {
+    /// Total amount allocated since the buffer was created
+    VkDeviceSize allocatedTotal = 0u;
+    /// Amount allocated since the last time the buffer was reset
+    VkDeviceSize allocatedSinceLastReset = 0u;
+  };
+
+
+  /**
+   * \brief Staging buffer
+   *
+   * Provides a simple linear staging buffer
+   * allocator for data uploads.
+   */
+  class DxvkStagingBuffer {
+
   public:
 
-    DxvkStagingDataAlloc(const Rc<DxvkDevice>& device);
-
-    ~DxvkStagingDataAlloc();
+    /**
+     * \brief Creates staging buffer
+     *
+     * \param [in] device DXVK device
+     * \param [in] size Buffer size
+     */
+    DxvkStagingBuffer(
+      const Rc<DxvkDevice>&     device,
+            VkDeviceSize        size);
 
     /**
-     * \brief Alloctaes a staging buffer slice
-     * 
-     * \param [in] align Alignment of the allocation
-     * \param [in] size Size of the allocation
-     * \returns Staging buffer slice
+     * \brief Frees staging buffer
      */
-    DxvkBufferSlice alloc(VkDeviceSize align, VkDeviceSize size);
+    ~DxvkStagingBuffer();
 
     /**
-     * \brief Deletes all staging buffers
-     * 
-     * Destroys allocated buffers and
-     * releases all buffer memory.
+     * \brief Allocates staging buffer memory
+     *
+     * Tries to suballocate from existing buffer,
+     * or creates a new buffer if necessary.
+     * \param [in] size Number of bytes to allocate
+     * \returns Allocated slice
      */
-    void trim();
+    DxvkBufferSlice alloc(VkDeviceSize size);
+
+    /**
+     * \brief Resets staging buffer and allocator
+     */
+    void reset();
+
+    /**
+     * \brief Retrieves allocation statistics
+     * \returns Current allocation statistics
+     */
+    DxvkStagingBufferStats getStatistics() const {
+      DxvkStagingBufferStats result = { };
+      result.allocatedTotal = m_allocationCounter;
+      result.allocatedSinceLastReset = m_allocationCounter - m_allocationCounterValueOnReset;
+      return result;
+    }
 
   private:
 
-    Rc<DxvkDevice>  m_device;
-    Rc<DxvkBuffer>  m_buffer;
-    VkDeviceSize    m_offset = 0;
+    Rc<DxvkDevice>  m_device = nullptr;
+    Rc<DxvkBuffer>  m_buffer = nullptr;
+    VkDeviceSize    m_offset = 0u;
+    VkDeviceSize    m_size = 0u;
 
-    std::queue<Rc<DxvkBuffer>> m_buffers;
-
-    Rc<DxvkBuffer> createBuffer(VkDeviceSize size);
+    VkDeviceSize    m_allocationCounter = 0u;
+    VkDeviceSize    m_allocationCounterValueOnReset = 0u;
 
   };
-  
+
 }

@@ -27,8 +27,6 @@ namespace dxvk {
     
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) final;
     
-    void STDMETHODCALLTYPE GetDevice(ID3D11Device** ppDevice) final;
-    
     void STDMETHODCALLTYPE GetResource(ID3D11Resource** ppResource) final;
     
     void STDMETHODCALLTYPE GetDesc(D3D11_RENDER_TARGET_VIEW_DESC* pDesc) final;
@@ -49,14 +47,16 @@ namespace dxvk {
       return type;
     }
     
+    Rc<DxvkBufferView> GetBufferView() const {
+      return m_buffer;
+    }
+
     Rc<DxvkImageView> GetImageView() const {
       return m_view;
     }
-    
-    VkImageLayout GetRenderLayout() const {
-      return m_view->imageInfo().tiling == VK_IMAGE_TILING_OPTIMAL
-        ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-        : VK_IMAGE_LAYOUT_GENERAL;
+
+    UINT GetSampleCount() const {
+      return UINT(m_view->image()->info().sampleCount);
     }
 
     D3D10RenderTargetView* GetD3D10Iface() {
@@ -68,21 +68,27 @@ namespace dxvk {
             D3D11_RENDER_TARGET_VIEW_DESC1*   pDesc);
     
     static D3D11_RENDER_TARGET_VIEW_DESC1 PromoteDesc(
-      const D3D11_RENDER_TARGET_VIEW_DESC*    pDesc);
+      const D3D11_RENDER_TARGET_VIEW_DESC*    pDesc,
+            UINT                              Plane);
     
     static HRESULT NormalizeDesc(
             ID3D11Resource*                   pResource,
             D3D11_RENDER_TARGET_VIEW_DESC1*   pDesc);
     
+    static UINT GetPlaneSlice(
+      const D3D11_RENDER_TARGET_VIEW_DESC1*   pDesc);
+
   private:
     
-    Com<D3D11Device>                  m_device;
     ID3D11Resource*                   m_resource;
     D3D11_RENDER_TARGET_VIEW_DESC1    m_desc;
     D3D11_VK_VIEW_INFO                m_info;
     Rc<DxvkImageView>                 m_view;
+    Rc<DxvkBufferView>                m_buffer;
     D3D10RenderTargetView             m_d3d10;
-    
+
+    D3DDestructionNotifier            m_destructionNotifier;
+
   };
   
 }

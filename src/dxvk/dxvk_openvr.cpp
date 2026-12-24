@@ -5,19 +5,7 @@
 #pragma GCC diagnostic ignored "-Wnon-virtual-dtor"
 #endif
 
-#ifdef __WINE__
-#include <dlfcn.h>
-
-#pragma push_macro("_WIN32")
-//request UNIX ABI from openvr.hpp
-#undef _WIN32
-#endif
-
 #include <openvr/openvr.hpp>
-
-#ifdef __WINE__
-#pragma pop_macro("_WIN32")
-#endif
 
 using VR_InitInternalProc        = vr::IVRSystem* (VR_CALLTYPE *)(vr::EVRInitError*, vr::EVRApplicationType);
 using VR_ShutdownInternalProc    = void  (VR_CALLTYPE *)();
@@ -34,7 +22,9 @@ namespace dxvk {
   VrFunctions g_vrFunctions;
   VrInstance VrInstance::s_instance;
 
-  VrInstance:: VrInstance() { }
+  VrInstance:: VrInstance() {
+    m_no_vr = env::getEnvVar("DXVK_NO_VR") == "1";
+  }
   VrInstance::~VrInstance() { }
 
 
@@ -43,29 +33,40 @@ namespace dxvk {
   }
   
   
-  DxvkNameSet VrInstance::getInstanceExtensions() {
-    std::lock_guard<std::mutex> lock(m_mutex);
+  DxvkExtensionList VrInstance::getInstanceExtensions() {
+    std::lock_guard<dxvk::mutex> lock(m_mutex);
     return m_insExtensions;
   }
 
 
-  DxvkNameSet VrInstance::getDeviceExtensions(uint32_t adapterId) {
-    std::lock_guard<std::mutex> lock(m_mutex);
+  DxvkExtensionList VrInstance::getDeviceExtensions(uint32_t adapterId) {
+    std::lock_guard<dxvk::mutex> lock(m_mutex);
     
     if (adapterId < m_devExtensions.size())
       return m_devExtensions[adapterId];
     
-    return DxvkNameSet();
+    return DxvkExtensionList();
   }
 
 
   void VrInstance::initInstanceExtensions() {
-    std::lock_guard<std::mutex> lock(m_mutex);
+    std::lock_guard<dxvk::mutex> lock(m_mutex);
 
-    if (!m_compositor)
+    if (m_no_vr || m_initializedDevExt)
+        return;
+
+    if (!m_vr_key)
+    {
+        LSTATUS status;
+
+        if ((status = RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Wine\\VR", 0, KEY_READ, &m_vr_key)))
+            Logger::info(str::format("OpenVR: could not open registry key, status ", status));
+    }
+
+    if (!m_vr_key && !m_compositor)
       m_compositor = this->getCompositor();
 
-    if (!m_compositor || m_initializedInsExt)
+    if (!m_vr_key && !m_compositor)
       return;
     
     m_insExtensions = this->queryInstanceExtensions();
@@ -74,45 +75,152 @@ namespace dxvk {
 
 
   void VrInstance::initDeviceExtensions(const DxvkInstance* instance) {
-    std::lock_guard<std::mutex> lock(m_mutex);
+    std::lock_guard<dxvk::mutex> lock(m_mutex);
 
-    if (!m_compositor || m_initializedDevExt)
+    if (m_no_vr || (!m_vr_key && !m_compositor) || m_initializedDevExt)
       return;
     
     for (uint32_t i = 0; instance->enumAdapters(i) != nullptr; i++) {
       m_devExtensions.push_back(this->queryDeviceExtensions(
-        instance->enumAdapters(i)->handle()));
+        instance->enumAdapters(i)));
     }
 
     m_initializedDevExt = true;
     this->shutdown();
   }
 
+  bool VrInstance::waitVrKeyReady() const {
+    DWORD type, value, wait_status, size;
+    LSTATUS status;
+    HANDLE event;
 
-  DxvkNameSet VrInstance::queryInstanceExtensions() const {
-    uint32_t len = m_compositor->GetVulkanInstanceExtensionsRequired(nullptr, 0);
-    std::vector<char> extensionList(len);
-    len = m_compositor->GetVulkanInstanceExtensionsRequired(extensionList.data(), len);
-    return parseExtensionList(std::string(extensionList.data(), len));
+    size = sizeof(value);
+    if ((status = RegQueryValueExA(m_vr_key, "state", nullptr, &type, reinterpret_cast<BYTE*>(&value), &size)))
+    {
+        Logger::err(str::format("OpenVR: could not query value, status ", status));
+        return false;
+    }
+    if (type != REG_DWORD)
+    {
+        Logger::err(str::format("OpenVR: unexpected value type ", type));
+        return false;
+    }
+
+    if (value)
+        return value == 1;
+
+    event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    while (1)
+    {
+        if (RegNotifyChangeKeyValue(m_vr_key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, event, TRUE))
+        {
+            Logger::err("Error registering registry change notification");
+            goto done;
+        }
+        size = sizeof(value);
+        if ((status = RegQueryValueExA(m_vr_key, "state", nullptr, &type, reinterpret_cast<BYTE*>(&value), &size)))
+        {
+            Logger::err(str::format("OpenVR: could not query value, status ", status));
+            goto done;
+        }
+        if (value)
+            break;
+        while ((wait_status = WaitForSingleObject(event, 1000)) == WAIT_TIMEOUT)
+            Logger::warn("VR state wait timeout (retrying)");
+
+        if (wait_status != WAIT_OBJECT_0)
+        {
+            Logger::err(str::format("Got unexpected wait status ", wait_status));
+            break;
+        }
+    }
+
+  done:
+    CloseHandle(event);
+    return value == 1;
+  }
+
+  DxvkExtensionList VrInstance::queryInstanceExtensions() const {
+    std::vector<char> extensionList;
+    DWORD len;
+
+    if (m_vr_key)
+    {
+        LSTATUS status;
+        DWORD type;
+
+        if (!this->waitVrKeyReady())
+            return DxvkExtensionList();
+
+        len = 0;
+        if ((status = RegQueryValueExA(m_vr_key, "openvr_vulkan_instance_extensions", nullptr, &type, nullptr, &len)))
+        {
+            Logger::err(str::format("OpenVR: could not query value, status ", status));
+            return DxvkExtensionList();
+        }
+        extensionList.resize(len);
+        if ((status = RegQueryValueExA(m_vr_key, "openvr_vulkan_instance_extensions", nullptr, &type, reinterpret_cast<BYTE*>(extensionList.data()), &len)))
+        {
+            Logger::err(str::format("OpenVR: could not query value, status ", status));
+            return DxvkExtensionList();
+        }
+    }
+    else
+    {
+        len = m_compositor->GetVulkanInstanceExtensionsRequired(nullptr, 0);
+        extensionList.resize(len);
+        len = m_compositor->GetVulkanInstanceExtensionsRequired(extensionList.data(), len);
+    }
+    return parseExtensionList(std::string(extensionList.data()));
   }
   
   
-  DxvkNameSet VrInstance::queryDeviceExtensions(VkPhysicalDevice adapter) const {
-    uint32_t len = m_compositor->GetVulkanDeviceExtensionsRequired(adapter, nullptr, 0);
-    std::vector<char> extensionList(len);
-    len = m_compositor->GetVulkanDeviceExtensionsRequired(adapter, extensionList.data(), len);
-    return parseExtensionList(std::string(extensionList.data(), len));
+  DxvkExtensionList VrInstance::queryDeviceExtensions(Rc<DxvkAdapter> adapter) const {
+    std::vector<char> extensionList;
+    DWORD len;
+
+    if (m_vr_key) {
+      LSTATUS status;
+      char name[256];
+      DWORD type;
+
+      if (!this->waitVrKeyReady())
+        return DxvkExtensionList();
+
+      auto adapterInfo = adapter->info();
+      sprintf(name, "PCIID:%04x:%04x", adapterInfo.vendorId, adapterInfo.deviceId);
+
+      len = 0;
+
+      if ((status = RegQueryValueExA(m_vr_key, name, nullptr, &type, nullptr, &len))) {
+        Logger::err(str::format("OpenVR: could not query value, status ", status));
+        return DxvkExtensionList();
+      }
+
+      extensionList.resize(len);
+
+      if ((status = RegQueryValueExA(m_vr_key, name, nullptr, &type, reinterpret_cast<BYTE*>(extensionList.data()), &len))) {
+        Logger::err(str::format("OpenVR: could not query value, status ", status));
+        return DxvkExtensionList();
+      }
+    } else {
+      len = m_compositor->GetVulkanDeviceExtensionsRequired(adapter->handle(), nullptr, 0);
+      extensionList.resize(len);
+      len = m_compositor->GetVulkanDeviceExtensionsRequired(adapter->handle(), extensionList.data(), len);
+    }
+
+    return parseExtensionList(std::string(extensionList.data()));
   }
   
   
-  DxvkNameSet VrInstance::parseExtensionList(const std::string& str) const {
-    DxvkNameSet result;
+  DxvkExtensionList VrInstance::parseExtensionList(const std::string& str) const {
+    DxvkExtensionList result;
     
     std::stringstream strstream(str);
     std::string       section;
     
     while (std::getline(strstream, section, ' '))
-      result.add(section.c_str());
+      result.push_back(vk::makeExtension(section.c_str()));
     
     return result;
   }
@@ -120,8 +228,6 @@ namespace dxvk {
   
   vr::IVRCompositor* VrInstance::getCompositor() {
     // Skip OpenVR initialization if requested
-    if (env::getEnvVar("DXVK_NO_VR") == "1")
-      return nullptr;
     
     // Locate the OpenVR DLL if loaded by the process. Some
     // applications may not have OpenVR loaded at the time
@@ -129,7 +235,7 @@ namespace dxvk {
     m_ovrApi = this->loadLibrary();
     
     if (!m_ovrApi) {
-      Logger::warn("OpenVR: Failed to locate module");
+      Logger::info("OpenVR: Failed to locate module");
       return nullptr;
     }
     
@@ -182,9 +288,15 @@ namespace dxvk {
 
 
   void VrInstance::shutdown() {
+    if (m_vr_key)
+    {
+        RegCloseKey(m_vr_key);
+        m_vr_key = nullptr;
+    }
+
     if (m_initializedOpenVr)
       g_vrFunctions.shutdownInternal();
-    
+
     if (m_loadedOvrApi)
       this->freeLibrary();
     
@@ -193,40 +305,27 @@ namespace dxvk {
   }
 
 
-  SoHandle VrInstance::loadLibrary() {
-    SoHandle handle = nullptr;
-    #ifdef __WINE__
-    // on winelib, load native openvr_api directly
-    if (!(handle = ::dlopen("libopenvr_api.so", RTLD_LAZY | RTLD_NOLOAD)))
-      handle = ::dlopen("libopenvr_api_dxvk.so", RTLD_LAZY | RTLD_LOCAL);
-    m_loadedOvrApi = handle != nullptr;
-    #else
-    if (!(handle = ::GetModuleHandle("openvr_api.dll"))) {
+  HMODULE VrInstance::loadLibrary() {
+    HMODULE handle;
+
+    // Use openvr_api.dll only if already loaded in the process (and reference it which GetModuleHandleEx does without
+    // GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT flag).
+    if (!::GetModuleHandleEx(0, "openvr_api.dll", &handle))
       handle = ::LoadLibrary("openvr_api_dxvk.dll");
-      m_loadedOvrApi = handle != nullptr;
-    }
-    #endif
+
+    m_loadedOvrApi = handle != nullptr;
     return handle;
   }
 
 
   void VrInstance::freeLibrary() {
-    #ifdef __WINE__
-    ::dlclose(m_ovrApi);
-    #else
     ::FreeLibrary(m_ovrApi);
-    #endif
   }
 
   
   void* VrInstance::getSym(const char* sym) {
-    #ifdef __WINE__
-    return reinterpret_cast<void*>(
-      ::dlsym(m_ovrApi, sym));
-    #else
     return reinterpret_cast<void*>(
       ::GetProcAddress(m_ovrApi, sym));
-    #endif
   }
   
 }

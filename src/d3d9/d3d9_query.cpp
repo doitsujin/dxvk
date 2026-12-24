@@ -41,11 +41,6 @@ namespace dxvk {
       case D3DQUERYTYPE_TIMESTAMPFREQ:
         break;
 
-      case D3DQUERYTYPE_VERTEXSTATS:
-        m_query[0] = dxvkDevice->createGpuQuery(
-          VK_QUERY_TYPE_PIPELINE_STATISTICS, 0, 0);
-        break;
-
       default:
         throw DxvkError(str::format("D3D9Query: Unsupported query type ", m_queryType));
     }
@@ -64,8 +59,11 @@ namespace dxvk {
       return S_OK;
     }
 
-    Logger::warn("D3D9Query::QueryInterface: Unknown interface query");
-    Logger::warn(str::format(riid));
+    if (logQueryInterfaceError(__uuidof(IDirect3DQuery9), riid)) {
+      Logger::warn("D3D9Query::QueryInterface: Unknown interface query");
+      Logger::warn(str::format(riid));
+    }
+
     return E_NOINTERFACE;
   }
 
@@ -101,8 +99,10 @@ namespace dxvk {
 
     if (dwIssueFlags == D3DISSUE_BEGIN) {
       if (QueryBeginnable(m_queryType)) {
-        if (m_state == D3D9_VK_QUERY_BEGUN && QueryEndable(m_queryType))
+        if (m_state == D3D9_VK_QUERY_BEGUN && QueryEndable(m_queryType)) {
+          m_resetCtr.fetch_add(1);
           m_parent->End(this);
+        }
 
         m_parent->Begin(this);
 
@@ -114,28 +114,48 @@ namespace dxvk {
         if (m_state != D3D9_VK_QUERY_BEGUN && QueryBeginnable(m_queryType))
           m_parent->Begin(this);
 
-        m_resetCtr.fetch_add(1, std::memory_order_acquire);
+        m_resetCtr.fetch_add(1);
 
         m_parent->End(this);
 
       }
       m_state = D3D9_VK_QUERY_ENDED;
     }
-      
+
     return D3D_OK;
   }
 
 
   HRESULT STDMETHODCALLTYPE D3D9Query::GetData(void* pData, DWORD dwSize, DWORD dwGetDataFlags) {
-    HRESULT hr = this->GetQueryData(pData, dwSize);
+    D3D9DeviceLock lock = m_parent->LockDevice();
 
     bool flush = dwGetDataFlags & D3DGETDATA_FLUSH;
+
+    if (unlikely(m_parent->IsDeviceLost())) {
+      return flush ? D3DERR_DEVICELOST : S_FALSE;
+    }
+
+    if (m_state == D3D9_VK_QUERY_CACHED) {
+      // Query data was already retrieved once.
+      // Use cached query data to prevent having to check the VK event
+      // and having to iterate over the VK queries again
+      if (likely(pData && dwSize)) {
+        if (m_queryType != D3DQUERYTYPE_EVENT) {
+          memcpy(pData, &m_dataCache, dwSize);
+        } else {
+          *static_cast<bool*>(pData) = true;
+        }
+      }
+      return D3D_OK;
+    }
+
+    HRESULT hr = this->GetQueryData(pData, dwSize);
 
     // If we get S_FALSE and it's not from the fact
     // they didn't call end, do some flushy stuff...
     if (flush && hr == S_FALSE && m_state != D3D9_VK_QUERY_BEGUN) {
       this->NotifyStall();
-      m_parent->FlushImplicit(FALSE);
+      m_parent->ConsiderFlush(GpuFlushType::ImplicitSynchronization);
     }
 
     return hr;
@@ -170,7 +190,12 @@ namespace dxvk {
       if (pData != nullptr)
         *static_cast<BOOL*>(pData) = signaled;
 
-      return signaled ? D3D_OK : S_FALSE;
+      if (signaled) {
+        m_state = D3D9_VK_QUERY_CACHED;
+        return D3D_OK;
+      } else {
+        return S_FALSE;
+      }
     }
     else {
       std::array<DxvkQueryData, MaxGpuQueries> queryData = { };
@@ -189,51 +214,46 @@ namespace dxvk {
       if (pData == nullptr)
         return D3D_OK;
 
-      auto* data = static_cast<D3D9_QUERY_DATA*>(pData);
 
       switch (m_queryType) {
         case D3DQUERYTYPE_VCACHE:
-          // Don't know what the hell any of this means.
-          // Nor do I care. This just makes games work.
-          data->VCache.Pattern     = MAKEFOURCC('H', 'C', 'A', 'C');
-          data->VCache.OptMethod   = 1;
-          data->VCache.CacheSize   = 24;
-          data->VCache.MagicNumber = 20;
-          return D3D_OK;
+          m_dataCache.VCache.Pattern     = MAKEFOURCC('C', 'A', 'C', 'H');
+          m_dataCache.VCache.OptMethod   = 1;
+          m_dataCache.VCache.CacheSize   = 16;
+          m_dataCache.VCache.MagicNumber = 7;
+          break;
 
         case D3DQUERYTYPE_OCCLUSION:
-          data->Occlusion = DWORD(queryData[0].occlusion.samplesPassed);
-          return D3D_OK;
+          m_dataCache.Occlusion = DWORD(queryData[0].occlusion.samplesPassed);
+          break;
 
         case D3DQUERYTYPE_TIMESTAMP:
-          data->Timestamp = queryData[0].timestamp.time;
-          return D3D_OK;
+          m_dataCache.Timestamp = queryData[0].timestamp.time;
+          break;
 
         case D3DQUERYTYPE_TIMESTAMPDISJOINT:
-          data->TimestampDisjoint = queryData[0].timestamp.time < queryData[1].timestamp.time;
-          return D3D_OK;
+          m_dataCache.TimestampDisjoint = queryData[0].timestamp.time < queryData[1].timestamp.time;
+          break;
 
         case D3DQUERYTYPE_TIMESTAMPFREQ:
-          data->TimestampFreq = GetTimestampQueryFrequency();
-          return D3D_OK;
-
-        case D3DQUERYTYPE_VERTEXSTATS:
-          data->VertexStats.NumRenderedTriangles      = queryData[0].statistic.iaPrimitives;
-          data->VertexStats.NumExtraClippingTriangles = queryData[0].statistic.clipPrimitives;
-          return D3D_OK;
+          m_dataCache.TimestampFreq = GetTimestampQueryFrequency();
+          break;
 
         default:
-          return D3D_OK;
+          break;
       }
+
+      if (likely(pData && dwSize))
+        memcpy(pData, &m_dataCache, dwSize);
+
+      m_state = D3D9_VK_QUERY_CACHED;
+      return D3D_OK;
     }
   }
 
 
   UINT64 D3D9Query::GetTimestampQueryFrequency() const {
-    Rc<DxvkDevice>  device  = m_parent->GetDXVKDevice();
-    Rc<DxvkAdapter> adapter = device->adapter();
-
-    VkPhysicalDeviceLimits limits = adapter->deviceProperties().limits;
+    const auto& limits = m_parent->GetDXVKDevice()->properties().core.properties.limits;
     return uint64_t(1'000'000'000.0f / limits.timestampPeriod);
   }
 
@@ -241,7 +261,6 @@ namespace dxvk {
   void D3D9Query::Begin(DxvkContext* ctx) {
     switch (m_queryType) {
       case D3DQUERYTYPE_OCCLUSION:
-      case D3DQUERYTYPE_VERTEXSTATS:
         ctx->beginQuery(m_query[0]);
         break;
 
@@ -261,7 +280,6 @@ namespace dxvk {
         ctx->writeTimestamp(m_query[0]);
         break;
 
-      case D3DQUERYTYPE_VERTEXSTATS:
       case D3DQUERYTYPE_OCCLUSION:
         ctx->endQuery(m_query[0]);
         break;
@@ -273,13 +291,12 @@ namespace dxvk {
       default: break;
     }
 
-    m_resetCtr.fetch_sub(1, std::memory_order_release);
+    m_resetCtr.fetch_sub(1);
   }
 
 
   bool D3D9Query::QueryBeginnable(D3DQUERYTYPE QueryType) {
     return QueryType == D3DQUERYTYPE_OCCLUSION
-        || QueryType == D3DQUERYTYPE_VERTEXSTATS
         || QueryType == D3DQUERYTYPE_TIMESTAMPDISJOINT;
   }
 
@@ -294,7 +311,7 @@ namespace dxvk {
   HRESULT D3D9Query::QuerySupported(D3D9DeviceEx* pDevice, D3DQUERYTYPE QueryType) {
     switch (QueryType) {
       case D3DQUERYTYPE_VCACHE:
-        if (!pDevice->GetOptions()->supportVCache)
+        if (!pDevice->SupportsVCacheQuery())
           return D3DERR_NOTAVAILABLE;
 
         return D3D_OK;
@@ -303,7 +320,6 @@ namespace dxvk {
       case D3DQUERYTYPE_TIMESTAMP:
       case D3DQUERYTYPE_TIMESTAMPDISJOINT:
       case D3DQUERYTYPE_TIMESTAMPFREQ:
-      case D3DQUERYTYPE_VERTEXSTATS:
         return D3D_OK;
 
       default:

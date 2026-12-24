@@ -5,50 +5,36 @@ namespace dxvk {
   
   D3D11BlendState::D3D11BlendState(
           D3D11Device*        device,
-    const D3D11_BLEND_DESC1&  desc)
-  : m_device(device), m_desc(desc), m_d3d10(this) {
+    const D3D11_BLEND_DESC1&  desc,
+          Container*          container)
+  : D3D11StateObject<ID3D11BlendState1, D3D11BlendState>(device, container),
+    m_desc(desc), m_d3d10(this), m_destructionNotifier(this) {
     // If Independent Blend is disabled, we must ignore the
     // blend modes for render target 1 to 7. In Vulkan, all
     // blend modes need to be identical in that case.
     for (uint32_t i = 0; i < m_blendModes.size(); i++) {
-      m_blendModes.at(i) = DecodeBlendMode(
+      m_blendModes[i] = DecodeBlendMode(
         desc.IndependentBlendEnable
           ? desc.RenderTarget[i]
           : desc.RenderTarget[0]);
     }
     
     // Multisample state is part of the blend state in D3D11
-    m_msState.sampleMask            = 0; // Set during bind
-    m_msState.enableAlphaToCoverage = desc.AlphaToCoverageEnable;
+    m_msState.setSampleMask(0u); // Set during bind
+    m_msState.setAlphaToCoverage(desc.AlphaToCoverageEnable);
     
     // Vulkan only supports a global logic op for the blend
     // state, which might be problematic in some cases.
     if (desc.IndependentBlendEnable && desc.RenderTarget[0].LogicOpEnable)
       Logger::warn("D3D11: Per-target logic ops not supported");
     
-    m_loState.enableLogicOp         = desc.RenderTarget[0].LogicOpEnable;
-    m_loState.logicOp               = DecodeLogicOp(desc.RenderTarget[0].LogicOp);
+    m_loState.setLogicOp(desc.RenderTarget[0].LogicOpEnable,
+      DecodeLogicOp(desc.RenderTarget[0].LogicOp));
   }
   
   
   D3D11BlendState::~D3D11BlendState() {
     
-  }
-  
-  
-  ULONG STDMETHODCALLTYPE D3D11BlendState::AddRef() {
-    ULONG refCount = m_refCount++;
-    if (!refCount)
-      m_device->AddRef();
-    return refCount + 1;
-  }
-
-
-  ULONG STDMETHODCALLTYPE D3D11BlendState::Release() {
-    ULONG refCount = --m_refCount;
-    if (!refCount)
-      m_device->Release();
-    return refCount;
   }
 
 
@@ -73,14 +59,17 @@ namespace dxvk {
       return S_OK;
     }
     
-    Logger::warn("D3D11BlendState::QueryInterface: Unknown interface query");
-    Logger::warn(str::format(riid));
+    if (riid == __uuidof(ID3DDestructionNotifier)) {
+      *ppvObject = ref(&m_destructionNotifier);
+      return S_OK;
+    }
+
+    if (logQueryInterfaceError(__uuidof(ID3D11BlendState), riid)) {
+      Logger::warn("D3D11BlendState::QueryInterface: Unknown interface query");
+      Logger::warn(str::format(riid));
+    }
+
     return E_NOINTERFACE;
-  }
-  
-  
-  void STDMETHODCALLTYPE D3D11BlendState::GetDevice(ID3D11Device** ppDevice) {
-    *ppDevice = ref(m_device);
   }
   
   
@@ -103,25 +92,6 @@ namespace dxvk {
   
   void STDMETHODCALLTYPE D3D11BlendState::GetDesc1(D3D11_BLEND_DESC1* pDesc) {
     *pDesc = m_desc;
-  }
-  
-  
-  void D3D11BlendState::BindToContext(
-    const Rc<DxvkContext>&  ctx,
-          uint32_t          sampleMask) const {
-    // We handled Independent Blend during object creation
-    // already, so if it is disabled, all elements in the
-    // blend mode array will be identical
-    for (uint32_t i = 0; i < m_blendModes.size(); i++)
-      ctx->setBlendMode(i, m_blendModes.at(i));
-    
-    // The sample mask is dynamic state in D3D11
-    DxvkMultisampleState msState = m_msState;
-    msState.sampleMask = sampleMask;
-    ctx->setMultisampleState(msState);
-    
-    // Set up logic op state as well
-    ctx->setLogicOpState(m_loState);
   }
   
   
@@ -209,15 +179,17 @@ namespace dxvk {
   
   DxvkBlendMode D3D11BlendState::DecodeBlendMode(
     const D3D11_RENDER_TARGET_BLEND_DESC1& BlendDesc) {
-    DxvkBlendMode mode;
-    mode.enableBlending   = BlendDesc.BlendEnable;
-    mode.colorSrcFactor   = DecodeBlendFactor(BlendDesc.SrcBlend, false);
-    mode.colorDstFactor   = DecodeBlendFactor(BlendDesc.DestBlend, false);
-    mode.colorBlendOp     = DecodeBlendOp(BlendDesc.BlendOp);
-    mode.alphaSrcFactor   = DecodeBlendFactor(BlendDesc.SrcBlendAlpha, true);
-    mode.alphaDstFactor   = DecodeBlendFactor(BlendDesc.DestBlendAlpha, true);
-    mode.alphaBlendOp     = DecodeBlendOp(BlendDesc.BlendOpAlpha);
-    mode.writeMask        = BlendDesc.RenderTargetWriteMask;
+    DxvkBlendMode mode = { };
+    mode.setBlendEnable(BlendDesc.BlendEnable);
+    mode.setColorOp(DecodeBlendFactor(BlendDesc.SrcBlend, false),
+                    DecodeBlendFactor(BlendDesc.DestBlend, false),
+                    DecodeBlendOp(BlendDesc.BlendOp));
+    mode.setAlphaOp(DecodeBlendFactor(BlendDesc.SrcBlendAlpha, true),
+                    DecodeBlendFactor(BlendDesc.DestBlendAlpha, true),
+                    DecodeBlendOp(BlendDesc.BlendOpAlpha));
+    mode.setWriteMask(BlendDesc.RenderTargetWriteMask);
+
+    mode.normalize();
     return mode;
   }
   

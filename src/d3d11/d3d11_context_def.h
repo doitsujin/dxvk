@@ -1,26 +1,19 @@
 #pragma once
 
-#include "d3d11_buffer.h"
 #include "d3d11_cmdlist.h"
 #include "d3d11_context.h"
-#include "d3d11_texture.h"
 
-#include <algorithm>
 #include <vector>
 
 namespace dxvk {
   
   struct D3D11DeferredContextMapEntry {
-    Com<ID3D11Resource>     pResource;
-    UINT                    Subresource;
-    D3D11_MAP               MapType;
-    UINT                    RowPitch;
-    UINT                    DepthPitch;
-    void*                   MapPointer;
+    uint64_t                  ResourceCookie = 0u;
+    D3D11_MAPPED_SUBRESOURCE  MapInfo = { };
   };
   
-  class D3D11DeferredContext : public D3D11DeviceContext {
-    
+  class D3D11DeferredContext : public D3D11CommonContext<D3D11DeferredContext> {
+    friend class D3D11CommonContext<D3D11DeferredContext>;
   public:
     
     D3D11DeferredContext(
@@ -28,10 +21,10 @@ namespace dxvk {
       const Rc<DxvkDevice>& Device,
             UINT            ContextFlags);
     
-    D3D11_DEVICE_CONTEXT_TYPE STDMETHODCALLTYPE GetType();
-    
-    UINT STDMETHODCALLTYPE GetContextFlags();
-    
+    HRESULT STDMETHODCALLTYPE QueryInterface(
+            REFIID                      riid,
+            void**                      ppvObject);
+
     HRESULT STDMETHODCALLTYPE GetData(
             ID3D11Asynchronous*         pAsync,
             void*                       pData,
@@ -81,9 +74,11 @@ namespace dxvk {
            ID3DDeviceContextState*           pState,
            ID3DDeviceContextState**          ppPreviousState);
 
+    D3D10DeviceLock LockContext() {
+      return D3D10DeviceLock();
+    }
+
   private:
-    
-    const UINT m_contextFlags;
     
     // Command list that we're recording
     Com<D3D11CommandList> m_commandList;
@@ -96,35 +91,51 @@ namespace dxvk {
     // Begun and ended queries, will also be stored in command list
     std::vector<Com<D3D11Query, false>> m_queriesBegun;
 
+    // Chunk ID within the current command list
+    uint64_t m_chunkId = 0ull;
+
+    D3DDestructionNotifier m_destructionNotifier;
+
     HRESULT MapBuffer(
             ID3D11Resource*               pResource,
-            D3D11_MAP                     MapType,
-            UINT                          MapFlags,
-            D3D11DeferredContextMapEntry* pMapEntry);
+            D3D11_MAPPED_SUBRESOURCE*     pMappedResource);
     
     HRESULT MapImage(
             ID3D11Resource*               pResource,
             UINT                          Subresource,
-            D3D11_MAP                     MapType,
-            UINT                          MapFlags,
-            D3D11DeferredContextMapEntry* pMapEntry);
-    
+            D3D11_MAPPED_SUBRESOURCE*     pMappedResource);
+
+    void UpdateMappedBuffer(
+            D3D11Buffer*                  pDstBuffer,
+            UINT                          Offset,
+            UINT                          Length,
+      const void*                         pSrcData,
+            UINT                          CopyFlags);
+
     void FinalizeQueries();
 
     Com<D3D11CommandList> CreateCommandList();
     
     void EmitCsChunk(DxvkCsChunkRef&& chunk);
 
+    uint64_t GetCurrentChunkId() const;
+
+    void TrackTextureSequenceNumber(
+            D3D11CommonTexture*           pResource,
+            UINT                          Subresource);
+
+    void TrackBufferSequenceNumber(
+            D3D11Buffer*                  pResource);
+
+    D3D11_MAPPED_SUBRESOURCE FindMapEntry(
+            uint64_t                      Coookie);
+
+    void AddMapEntry(
+            uint64_t                      Cookie,
+      const D3D11_MAPPED_SUBRESOURCE&     MapInfo);
+
     static DxvkCsChunkFlags GetCsChunkFlags(
             D3D11Device*                  pDevice);
-    
-    auto FindMapEntry(ID3D11Resource* pResource, UINT Subresource) {
-      return std::find_if(m_mappedResources.rbegin(), m_mappedResources.rend(),
-        [pResource, Subresource] (const D3D11DeferredContextMapEntry& entry) {
-          return entry.pResource   == pResource
-              && entry.Subresource == Subresource;
-        });
-    }
     
   };
   

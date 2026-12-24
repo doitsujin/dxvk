@@ -5,7 +5,16 @@
 #include "dxvk_hud_font.h"
 
 namespace dxvk::hud {
-  
+
+  /**
+   * \brief HUD options
+   */
+  struct HudOptions {
+    float scale = 1.0f;
+    float opacity = 1.0f;
+  };
+
+
   /**
    * \brief HUD coordinates
    * 
@@ -13,61 +22,61 @@ namespace dxvk::hud {
    * corner of the swap image, in pixels.
    */
   struct HudPos {
-    float x;
-    float y;
-  };
-  
-  /**
-   * \brief Texture coordinates
-   * 
-   * Absolute texture coordinates that are used
-   * to pick letters in the font texture.
-   */
-  struct HudTexCoord {
-    uint32_t u;
-    uint32_t v;
-  };
-  
-  /**
-   * \brief Color
-   * 
-   * SRGB color with alpha channel. The text
-   * will use this color for the most part.
-   */
-  struct HudColor {
-    float r;
-    float g;
-    float b;
-    float a;
+    int32_t x = 0;
+    int32_t y = 0;
   };
 
-  /**
-   * \brief Normalized color
-   * SRGB color with alpha channel.
-   */
-  struct HudNormColor {
-    uint8_t r;
-    uint8_t g;
-    uint8_t b;
-    uint8_t a;
-  };
-  
-  /**
-   * \brief Text vertex and texture coordinates
-   */
-  struct HudTextVertex {
-    HudPos        position;
-    HudTexCoord   texcoord;
-  };
 
   /**
-   * \brief Line vertex and color
+   * \brief Draw parameters for text
    */
-  struct HudLineVertex {
-    HudPos        position;
-    HudNormColor  color;
+  struct HudTextDrawInfo {
+    uint32_t textOffset = 0u;
+    uint16_t textLength = 0u;
+    uint16_t fontSize = 0u;
+    int16_t  posX = 0;
+    int16_t  posY = 0;
+    uint32_t color = 0u;
   };
-  
+
+
+  struct HudPushConstants {
+    VkExtent2D surfaceSize;
+    float opacity;
+    float scale;
+    uint32_t sampler;
+  };
+
+
+  /**
+   * \brief Pipeline key
+   */
+  struct HudPipelineKey {
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkColorSpaceKHR colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+
+    size_t hash() const {
+      DxvkHashState hash;
+      hash.add(uint32_t(format));
+      hash.add(uint32_t(colorSpace));
+      return hash;
+    }
+
+    bool eq(const HudPipelineKey& other) const {
+      return format == other.format && colorSpace == other.colorSpace;
+    }
+  };
+
+
+  /**
+   * \brief Specialization constants
+   */
+  struct HudSpecConstants {
+    VkColorSpaceKHR dstSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    VkBool32 dstIsSrgb = VK_FALSE;
+  };
+
+
   /**
    * \brief Text renderer for the HUD
    * 
@@ -75,102 +84,87 @@ namespace dxvk::hud {
    * display performance and driver information.
    */
   class HudRenderer {
-    constexpr static uint32_t MaxTextVertexCount    = 512 * 6;
-    constexpr static uint32_t MaxTextInstanceCount  = 64;
-    constexpr static uint32_t MaxLineVertexCount    = 1024;
-
-    struct VertexBufferData {
-      HudColor              textColors[MaxTextInstanceCount];
-      HudTextVertex         textVertices[MaxTextVertexCount];
-      HudLineVertex         lineVertices[MaxLineVertexCount];
-    };
+    constexpr static VkDeviceSize DataBufferSize = 16384;
   public:
     
     HudRenderer(
       const Rc<DxvkDevice>&   device);
     
     ~HudRenderer();
-    
+
     void beginFrame(
-      const Rc<DxvkContext>&  context,
-            VkExtent2D        surfaceSize);
-    
+      const Rc<DxvkCommandList>&ctx,
+      const Rc<DxvkImageView>&  dstView,
+      const HudOptions&         options);
+
+    void endFrame(
+      const Rc<DxvkCommandList>&ctx);
+
     void drawText(
-            float             size,
-            HudPos            pos,
-            HudColor          color,
-      const std::string&      text);
-    
-    void drawLines(
-            size_t            vertexCount,
-      const HudLineVertex*    vertexData);
-    
-    VkExtent2D surfaceSize() const {
-      return m_surfaceSize;
-    }
-    
+            uint32_t            size,
+            HudPos              pos,
+            uint32_t            color,
+      const std::string&        text);
+
+    void drawTextIndirect(
+      const Rc<DxvkCommandList>&ctx,
+      const HudPipelineKey&     key,
+      const DxvkResourceBufferInfo& drawArgs,
+      const DxvkResourceBufferInfo& drawInfos,
+      const Rc<DxvkBufferView>& textView,
+            uint32_t            drawCount);
+
+    void flushDraws(
+      const Rc<DxvkCommandList>&ctx,
+      const Rc<DxvkImageView>&  dstView,
+      const HudOptions&         options);
+
+    HudPipelineKey getPipelineKey(
+      const Rc<DxvkImageView>&  dstView) const;
+
+    HudSpecConstants getSpecConstants(
+      const HudPipelineKey&     key) const;
+
+    HudPushConstants getPushConstants() const;
+
+    VkSpecializationInfo getSpecInfo(
+      const HudSpecConstants*   constants) const;
+
   private:
-    
-    enum class Mode {
-      RenderNone,
-      RenderText,
-      RenderLines,
-    };
 
-    struct ShaderPair {
-      Rc<DxvkShader> vert;
-      Rc<DxvkShader> frag;
-    };
-    
-    std::array<uint8_t, 256> m_charMap;
-    
-    Mode                m_mode;
-    VkExtent2D          m_surfaceSize;
-    Rc<DxvkContext>     m_context;
-    
-    ShaderPair          m_textShaders;
-    ShaderPair          m_lineShaders;
-    
-    Rc<DxvkImage>       m_fontImage;
-    Rc<DxvkImageView>   m_fontView;
-    Rc<DxvkSampler>     m_fontSampler;
-    
-    Rc<DxvkBuffer>      m_vertexBuffer;
-    VertexBufferData*   m_vertexData = nullptr;
+    Rc<DxvkDevice>          m_device;
 
-    uint32_t            m_currTextVertex    = 0;
-    uint32_t            m_currTextInstance  = 0;
-    uint32_t            m_currLineVertex    = 0;
+    Rc<DxvkBuffer>          m_fontBuffer;
+    Rc<DxvkImage>           m_fontTexture;
+    Rc<DxvkImageView>       m_fontTextureView;
+    Rc<DxvkSampler>         m_fontSampler;
 
-    void allocVertexBufferSlice();
-    
-    void beginTextRendering();
-    
-    void beginLineRendering();
-    
-    ShaderPair createTextShaders(
-      const Rc<DxvkDevice>& device);
-    
-    ShaderPair createLineShaders(
-      const Rc<DxvkDevice>& device);
-    
-    Rc<DxvkImage> createFontImage(
-      const Rc<DxvkDevice>& device);
-    
-    Rc<DxvkImageView> createFontView(
-      const Rc<DxvkDevice>& device);
-    
-    Rc<DxvkSampler> createFontSampler(
-      const Rc<DxvkDevice>& device);
-    
-    Rc<DxvkBuffer> createVertexBuffer(
-      const Rc<DxvkDevice>& device);
-    
-    void initFontTexture(
-      const Rc<DxvkDevice>&  device);
-    
-    void initCharMap();
-    
+    Rc<DxvkBuffer>          m_textBuffer;
+    Rc<DxvkBufferView>      m_textBufferView;
+
+    std::vector<HudTextDrawInfo>  m_textDraws;
+    std::vector<char>             m_textData;
+
+    const DxvkPipelineLayout* m_textPipelineLayout = nullptr;
+
+    HudPushConstants        m_pushConstants = { };
+
+    std::unordered_map<HudPipelineKey,
+      VkPipeline, DxvkHash, DxvkEq> m_textPipelines;
+
+    void createFontResources();
+
+    void uploadFontResources(
+      const Rc<DxvkCommandList>&ctx);
+
+    const DxvkPipelineLayout* createPipelineLayout();
+
+    VkPipeline createPipeline(
+      const HudPipelineKey&     key);
+
+    VkPipeline getPipeline(
+      const HudPipelineKey&     key);
+
   };
   
 }
