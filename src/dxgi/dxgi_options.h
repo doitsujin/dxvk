@@ -54,6 +54,9 @@ namespace dxvk {
     /// Reports Intel GPUs as a different vendor (usually AMD)
     bool hideIntelGpu;
 
+    /// Reports Qualcomm GPUs as a different vendor (usually AMD)
+    bool hideQualcommGpu;
+
     /// Enable HDR
     bool enableHDR;
 

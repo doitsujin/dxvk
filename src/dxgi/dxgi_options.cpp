@@ -229,11 +229,12 @@ namespace dxvk {
     this->hideNvkGpu = this->hideNvidiaGpu;
     applyTristate(this->hideNvkGpu, config.getOption<Tristate>("dxgi.hideNvkGpu", Tristate::Auto));
 
-    // Expose AMD and Intel GPU by default, unless a config override is active.
+    // Expose AMD, Intel and Qualcomm GPU by default, unless a config override is active.
     // Implement as a tristate so that we have the option to introduce similar
     // logic to Nvidia later, if necessary.
     this->hideAmdGpu = config.getOption<Tristate>("dxgi.hideAmdGpu", Tristate::Auto) == Tristate::True;
     this->hideIntelGpu = config.getOption<Tristate>("dxgi.hideIntelGpu", Tristate::Auto) == Tristate::True;
+    this->hideQualcommGpu = config.getOption<Tristate>("dxgi.hideQualcommGpu", Tristate::Auto) == Tristate::True;
 
     this->enableHDR = config.getOption<bool>("dxgi.enableHDR", env::getEnvVar("DXVK_HDR") == "1");
 
