@@ -75,7 +75,7 @@ namespace dxvk {
     m_d3d11Options2.ConservativeRasterizationTier         = DetermineConservativeRasterizationTier(Device, FeatureLevel);
     m_d3d11Options2.TiledResourcesTier                    = tiledResourcesTier;
     m_d3d11Options2.StandardSwizzle                       = FALSE;
-    m_d3d11Options2.UnifiedMemoryArchitecture             = FALSE;
+    m_d3d11Options2.UnifiedMemoryArchitecture             = Device.isUnifiedMemoryArchitecture();
 
     if (FeatureLevel >= D3D_FEATURE_LEVEL_11_0)
       m_d3d11Options2.MapOnDefaultTextures                = TRUE;
