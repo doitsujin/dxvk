@@ -61,6 +61,10 @@ namespace dxvk {
       { "dxgi.enableDummyCompositionSwapchain", "True" }
     }} },
 
+    { R"(\\GoWR\.exe$)", {{
+      { "dxgi.hideQualcommGpu",             "True" },
+    }} },
+
     /**********************************************/
     /* D3D11 GAMES                                */
     /**********************************************/
