@@ -5118,11 +5118,14 @@ namespace dxvk {
       // The texture (or the buffer) was written to on the GPU.
       // This can be either the image (for D3DPOOL_DEFAULT) or the buffer directly (for D3DPOOL_SYSTEMMEM).
 
-      if (unlikely(pResource->GetFormatMapping().ConversionFormatInfo.FormatType != D3D9ConversionFormat_None)) {
-        Logger::err(str::format("Reading back format", pResource->Desc()->Format, " is not supported. It is uploaded using the fomrat converter."));
-      }
+      // Converted images don't match the mapping buffer's layout or size,
+      // so copying them back would overrun it.
+      const bool converted = pResource->GetFormatMapping().ConversionFormatInfo.FormatType != D3D9ConversionFormat_None;
 
-      if (pResource->GetImage() != nullptr) {
+      if (unlikely(converted))
+        Logger::warn(str::format("Reading back format ", pResource->Desc()->Format, " is not supported. It is uploaded using the format converter."));
+
+      if (pResource->GetImage() != nullptr && likely(!converted)) {
         // If an image exists, all GPU writes modify that. Copy it to the mapping buffer.
 
         // if packedFormat is VK_FORMAT_UNDEFINED
