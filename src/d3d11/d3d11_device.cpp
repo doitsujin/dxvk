@@ -1791,6 +1791,19 @@ namespace dxvk {
         return GetFormatSupportFlags(info->InFormat, nullptr, &info->OutFormatSupport2);
       } return S_OK;
 
+      case D3D11_FEATURE_D3D11_OPTIONS2: {
+        HRESULT hr = m_deviceFeatures.GetFeatureData(
+          Feature, FeatureSupportDataSize, pFeatureSupportData);
+
+        if (SUCCEEDED(hr)) {
+          const auto* options = static_cast<const D3D11_FEATURE_DATA_D3D11_OPTIONS2*>(pFeatureSupportData);
+          Logger::info(str::format("D3D11 OPTIONS2: MapOnDefaultTextures=", options->MapOnDefaultTextures,
+            " UnifiedMemoryArchitecture=", options->UnifiedMemoryArchitecture));
+        }
+
+        return hr;
+      }
+
       default:
         // For everything else, we can use the device feature struct
         // that we already initialized during device creation.
