@@ -14,6 +14,37 @@ namespace dxvk {
   
 extern "C" {
   using namespace dxvk;
+
+  static bool IsValidFeatureLevel(D3D_FEATURE_LEVEL FeatureLevel) {
+    switch (FeatureLevel) {
+      case D3D_FEATURE_LEVEL_9_1:
+      case D3D_FEATURE_LEVEL_9_2:
+      case D3D_FEATURE_LEVEL_9_3:
+      case D3D_FEATURE_LEVEL_10_0:
+      case D3D_FEATURE_LEVEL_10_1:
+      case D3D_FEATURE_LEVEL_11_0:
+      case D3D_FEATURE_LEVEL_11_1:
+      case D3D_FEATURE_LEVEL_12_0:
+      case D3D_FEATURE_LEVEL_12_1:
+        return true;
+      default:
+        return static_cast<UINT>(FeatureLevel) == 0xc200u; /* D3D_FEATURE_LEVEL_12_2 */
+    }
+  }
+
+  static bool ValidateFeatureLevels(
+    const D3D_FEATURE_LEVEL*  pFeatureLevels,
+          UINT                FeatureLevels) {
+    if (FeatureLevels && !pFeatureLevels)
+      return false;
+
+    for (UINT i = 0; i < FeatureLevels; i++) {
+      if (!IsValidFeatureLevel(pFeatureLevels[i]))
+        return false;
+    }
+
+    return true;
+  }
   
   HRESULT D3D11InternalCreateDevice(
           IDXGIFactory*       pFactory,
@@ -59,6 +90,9 @@ extern "C" {
       D3D_FEATURE_LEVEL_9_2,  D3D_FEATURE_LEVEL_9_1,
     };
     
+    if (!ValidateFeatureLevels(pFeatureLevels, FeatureLevels))
+      return E_INVALIDARG;
+
     if (!pFeatureLevels || !FeatureLevels) {
       pFeatureLevels = defaultFeatureLevels.data();
       FeatureLevels  = defaultFeatureLevels.size();
@@ -135,6 +169,16 @@ extern "C" {
     
     if (ppSwapChain && !pSwapChainDesc)
       return E_INVALIDARG;
+
+    if (SDKVersion != D3D11_SDK_VERSION) {
+      Logger::err(str::format("D3D11CreateDevice: Unsupported SDK version ", SDKVersion));
+      return E_INVALIDARG;
+    }
+
+    if (!ValidateFeatureLevels(pFeatureLevels, FeatureLevels)) {
+      Logger::err("D3D11CreateDevice: Invalid feature level array");
+      return E_INVALIDARG;
+    }
     
     if (!pAdapter) {
       // We'll treat everything as hardware, even if the
@@ -142,11 +186,16 @@ extern "C" {
       if (DriverType != D3D_DRIVER_TYPE_HARDWARE)
       {
         Logger::warn(str::format("D3D11CreateDevice: Unsupported driver type ", DriverType, ", Flags ", Flags));
-        if (DriverType == D3D_DRIVER_TYPE_UNKNOWN || DriverType == D3D_DRIVER_TYPE_SOFTWARE)
+        if (DriverType != D3D_DRIVER_TYPE_REFERENCE
+         && DriverType != D3D_DRIVER_TYPE_NULL
+         && DriverType != D3D_DRIVER_TYPE_WARP)
           return E_INVALIDARG;
         if (Flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
           return DXGI_ERROR_UNSUPPORTED;
       }
+
+      if (Software)
+        return E_INVALIDARG;
       
       // We'll use the first adapter returned by a DXGI factory
       hr = CreateDXGIFactory1(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&dxgiFactory));
