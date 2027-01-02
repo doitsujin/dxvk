@@ -122,6 +122,8 @@ namespace dxvk {
     if (openReadWriteLocked()) {
       if (parseLut())
         return Status::OpenReadWrite;
+
+      m_lut.clear();
     }
 
     if (openWriteOnlyLocked())
@@ -202,6 +204,7 @@ namespace dxvk {
     LutHeader header;
 
     size_t size = m_lutFile.size();
+    size_t binSize = m_binFile.size();
     size_t offset = 0u;
 
     if (!readBytes(m_lutFile, header.magic.data(), offset, header.magic.size())
@@ -225,19 +228,22 @@ namespace dxvk {
         return false;
       }
 
+      if (e.offset > binSize || uint64_t(e.binarySize) + e.metadataSize > binSize - e.offset) {
+        Logger::warn("Cache look-up table is corrupt.");
+        return false;
+      }
+
       m_lut.insert_or_assign(k, e);
     }
-
-    auto cacheSize = m_binFile.size();;
 
     std::stringstream message;
     message << "Cache: " << m_lut.size() << " shaders (";
 
-    if (cacheSize >= (1ull << 20)) {
-      auto mib = (10ull * cacheSize) >> 20;
+    if (binSize >= (1ull << 20)) {
+      auto mib = (10ull * binSize) >> 20;
       message << (mib / 10ull) << "." << (mib % 10ull) << " MB";
     } else {
-      message << (cacheSize >> 10u) << " kB";
+      message << (binSize >> 10u) << " kB";
     }
 
     message << ")";
@@ -458,10 +464,13 @@ namespace dxvk {
     uint32_t xfbCount = 0u;
     status = status && read(stream, offset, xfbCount);
 
-    key.createInfo.xfbEntries.resize(xfbCount);
+    for (uint32_t i = 0u; status && i < xfbCount; i++) {
+      dxbc_spv::ir::IoXfbInfo xfb = { };
+      status = readShaderXfbInfo(stream, offset, xfb);
 
-    for (uint32_t i = 0u; i < xfbCount; i++)
-      status = status && readShaderXfbInfo(stream, offset, key.createInfo.xfbEntries[i]);
+      if (status)
+        key.createInfo.xfbEntries.push_back(std::move(xfb));
+    }
 
     return status;
   }
