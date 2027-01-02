@@ -141,8 +141,8 @@ namespace dxvk {
       util::FileFlag::AllowWrite,
       util::FileFlag::Exclusive);
 
-    m_binFile.open(path + m_filePaths.binFile, flags);
-    m_lutFile.open(path + m_filePaths.lutFile, flags);
+    if (m_binFile.open(path + m_filePaths.binFile, flags))
+      m_lutFile.open(path + m_filePaths.lutFile, flags);
 
     if (!m_binFile || !m_lutFile)
       return false;
@@ -161,8 +161,8 @@ namespace dxvk {
       util::FileFlag::Truncate,
       util::FileFlag::Exclusive);
 
-    m_binFile.open(path + m_filePaths.binFile, flags);
-    m_lutFile.open(path + m_filePaths.lutFile, flags);
+    if (m_binFile.open(path + m_filePaths.binFile, flags))
+      m_lutFile.open(path + m_filePaths.lutFile, flags);
 
     if (!m_binFile || !m_lutFile) {
       if (!env::createDirectory(m_filePaths.directory)) {
@@ -170,8 +170,8 @@ namespace dxvk {
         return false;
       }
 
-      m_binFile.open(path + m_filePaths.binFile, flags);
-      m_lutFile.open(path + m_filePaths.lutFile, flags);
+      if (m_binFile.open(path + m_filePaths.binFile, flags))
+        m_lutFile.open(path + m_filePaths.lutFile, flags);
     }
 
     if (!m_binFile)
