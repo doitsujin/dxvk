@@ -1,4 +1,11 @@
-#include <fstream>
+#ifndef _WIN32
+#include <cerrno>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "./com/com_include.h"
 
@@ -150,93 +157,116 @@ namespace dxvk::util {
   using FileImpl = Win32File;
 #else
 
-  class StlFile : public FileIface {
+  class PosixFile : public FileIface {
 
   public:
 
-    StlFile(const std::string& path, FileFlags flags) {
-      std::ios_base::openmode mode = std::ios_base::binary;
-
-      if (flags.test(FileFlag::AllowRead))
-        mode |= std::ios_base::in;
+    PosixFile(const std::string& path, FileFlags flags) {
+      int mode = O_CLOEXEC;
 
       if (flags.test(FileFlag::AllowWrite))
-        mode |= std::ios_base::out;
+        mode |= flags.test(FileFlag::AllowRead) ? O_RDWR : O_WRONLY;
+      else
+        mode |= O_RDONLY;
 
       if (flags.test(FileFlag::Truncate))
-        mode |= std::ios_base::trunc;
+        mode |= O_CREAT;
 
-      m_file.open(path, mode);
+      do {
+        m_file = ::open(path.c_str(), mode, 0666);
+      } while (m_file < 0 && errno == EINTR);
+
+      if (m_file < 0)
+        return;
+
+      if (flags.test(FileFlag::Exclusive) && ::flock(m_file, LOCK_EX | LOCK_NB)) {
+        close();
+        return;
+      }
+
+      if (flags.test(FileFlag::Truncate) && ::ftruncate(m_file, 0))
+        close();
     }
 
-    ~StlFile() {
-
+    ~PosixFile() {
+      close();
     }
 
     bool read(size_t offset, size_t size, void* data) {
-      if (!status())
-        return false;
+      auto buffer = reinterpret_cast<char*>(data);
 
-      if (!m_file.seekg(offset, std::ios_base::beg))
-        return false;
+      while (size) {
+        ssize_t read = ::pread(m_file, buffer, size, offset);
 
-      return bool(m_file.read(reinterpret_cast<char*>(data), size));
+        if (read < 0 && errno == EINTR)
+          continue;
+
+        if (read <= 0)
+          return false;
+
+        buffer += read;
+        offset += read;
+        size -= read;
+      }
+
+      return status();
     }
 
     bool write(size_t offset, size_t size, const void* data) {
-      if (!status())
-        return false;
+      auto buffer = reinterpret_cast<const char*>(data);
 
-      if (!m_file.seekp(offset, std::ios_base::beg))
-        return false;
+      while (size) {
+        ssize_t written = ::pwrite(m_file, buffer, size, offset);
 
-      return bool(m_file.write(reinterpret_cast<const char*>(data), size));
+        if (written < 0 && errno == EINTR)
+          continue;
+
+        if (written <= 0)
+          return false;
+
+        buffer += written;
+        offset += written;
+        size -= written;
+      }
+
+      return status();
     }
 
     bool append(size_t size, const void* data) {
-      if (!status())
-        return false;
-
-      if (!m_file.seekp(0, std::ios_base::end))
-        return false;
-
-      return bool(m_file.write(reinterpret_cast<const char*>(data), size));
+      return write(this->size(), size, data);
     }
 
     size_t size() {
-      if (status()) {
-        if (m_flags.test(FileFlag::AllowWrite)) {
-          if (m_file.seekp(0, std::ios_base::end))
-            return size_t(m_file.tellp());
-        } else {
-          if (m_file.seekg(0, std::ios_base::end))
-            return size_t(m_file.tellg());
-        }
-      }
+      struct stat info = { };
 
-      return 0u;
+      if (::fstat(m_file, &info))
+        return 0u;
+
+      return info.st_size;
     }
 
     bool status() const {
-      return m_file.is_open() && m_file;
+      return m_file >= 0;
     }
 
     bool flush() {
-      if (!status())
-        return false;
-
-      m_file.flush();
-      return true;
+      return status();
     }
 
   private:
 
-    FileFlags     m_flags = { };
-    std::fstream  m_file;
+    int m_file = -1;
+
+    void close() {
+      if (m_file >= 0)
+        ::close(m_file);
+
+      m_file = -1;
+    }
 
   };
 
-  using FileImpl = StlFile;
+  using FileImpl = PosixFile;
 #endif
 
   FileIface::~FileIface() {
